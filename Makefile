@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help deps dev demo test build run run-demo install uninstall gif release clean
+.PHONY: help deps dev demo test build run run-demo install uninstall gif release patch minor major clean
 
 BIN := build/ram
 # Where `make install` puts the binary: ~/.local/bin unless PREFIX says otherwise.
@@ -56,6 +56,15 @@ gif: node_modules ## Record assets/ram.gif from --demo (needs Pillow and ffmpeg)
 
 release: node_modules ## Tag and publish a release: make release VERSION=x.y.z [DRY_RUN=1]
 	@DRY_RUN=$(DRY_RUN) scripts/release.sh "$(VERSION)"
+
+patch: node_modules ## Release the next patch version: 0.1.0 -> 0.1.1 [DRY_RUN=1]
+	@DRY_RUN=$(DRY_RUN) scripts/release.sh patch
+
+minor: node_modules ## Release the next minor version: 0.1.0 -> 0.2.0 [DRY_RUN=1]
+	@DRY_RUN=$(DRY_RUN) scripts/release.sh minor
+
+major: node_modules ## Release the next major version: 0.1.0 -> 1.0.0 [DRY_RUN=1]
+	@DRY_RUN=$(DRY_RUN) scripts/release.sh major
 
 clean: ## Remove the build output
 	rm -rf build

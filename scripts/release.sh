@@ -6,12 +6,24 @@ set -euo pipefail
 
 version="${1:-}"
 dry="${DRY_RUN:-0}"
-tag="v$version"
 
 die() {
   echo "release: $*" >&2
   exit 1
 }
+
+# patch, minor or major bumps the version in package.json.
+current="$(node -p 'require("./package.json").version')"
+if [[ "$version" =~ ^(patch|minor|major)$ ]]; then
+  IFS=. read -r major minor patch <<<"$current"
+  case "$version" in
+    patch) version="$major.$minor.$((patch + 1))" ;;
+    minor) version="$major.$((minor + 1)).0" ;;
+    major) version="$((major + 1)).0.0" ;;
+  esac
+  echo "release: $current -> $version"
+fi
+tag="v$version"
 
 run() {
   if [[ "$dry" == 1 ]]; then
@@ -21,7 +33,7 @@ run() {
   fi
 }
 
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: make release VERSION=x.y.z"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: make release VERSION=x.y.z|patch|minor|major"
 [[ "$(git branch --show-current)" == main ]] || die "switch to main first"
 [[ -z "$(git status --porcelain)" ]] || die "commit or stash your changes first"
 command -v gh >/dev/null || die "needs the GitHub CLI (gh)"
@@ -31,7 +43,6 @@ git fetch --quiet origin main --tags
 [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || die "main differs from origin/main: pull or push first"
 ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null || die "$tag already exists"
 
-current="$(node -p 'require("./package.json").version')"
 newest="$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)"
 [[ "$newest" == "$version" ]] || die "$version is older than the current version, $current"
 

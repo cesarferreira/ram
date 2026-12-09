@@ -76,7 +76,7 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 | Install or remove the binary | `make install` / `make uninstall` |
 | Run the tests | `make test` |
 | Record `assets/ram.gif` again | `make gif` |
-| Tag and publish a release with binaries | `make release VERSION=x.y.z` |
+| Tag and publish a release with binaries | `make patch` / `make minor` / `make major`, or `make release VERSION=x.y.z` |
 
 Run `make` to list every target.
 
