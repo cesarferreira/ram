@@ -13,5 +13,6 @@
   },
   "engines": { "node": ">=24" },
   "dependencies": { "tui": "0.4.1" },
-  "devDependencies": { "scriptc": "^0.5.1" }
+  "devDependencies": { "scriptc": "^0.5.1" },
+  "allowScripts": { "scriptc@0.5.2": true }
 }

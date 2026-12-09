@@ -28,6 +28,8 @@ make install
 
 This builds a native binary with [scriptc](https://www.npmjs.com/package/scriptc) and copies it to `~/.local/bin/ram`. It needs Node.js 24 or later, clang and a linker. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. To run it without building, use `make dev`.
 
+`package.json` allows the locked version of `scriptc` to run its native setup script during installation. When updating `scriptc`, review its setup script and update the approval with `npm install-scripts approve scriptc`.
+
 ## Quickstart
 
 Run `ram` to see your own machine:
