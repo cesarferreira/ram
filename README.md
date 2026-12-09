@@ -20,13 +20,21 @@ Your machine slows down and you want to know why. `ram` shows how much memory is
 
 ## Install
 
+Download the binary for your platform from the [latest release](https://github.com/cesarferreira/ram/releases/latest). There are builds for `darwin-arm64`, `linux-x64` and `linux-arm64`:
+
+```bash
+curl -fsSL https://github.com/cesarferreira/ram/releases/latest/download/ram-darwin-arm64.tar.gz | tar -xz -C ~/.local/bin
+```
+
+Or build it from source. You need Node.js 24 or later, clang and a linker:
+
 ```bash
 git clone https://github.com/cesarferreira/ram.git
 cd ram
 make install
 ```
 
-This builds a native binary with [scriptc](https://www.npmjs.com/package/scriptc) and copies it to `~/.local/bin/ram`. It needs Node.js 24 or later, clang and a linker. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. To run it without building, use `make dev`.
+`make install` builds a native binary with [scriptc](https://www.npmjs.com/package/scriptc) and copies it to `~/.local/bin/ram`. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. To run it without building, use `make dev`.
 
 `package.json` allows the locked version of `scriptc` to run its native setup script during installation. When updating `scriptc`, review its setup script and update the approval with `npm install-scripts approve scriptc`.
 
@@ -68,6 +76,7 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 | Install or remove the binary | `make install` / `make uninstall` |
 | Run the tests | `make test` |
 | Record `assets/ram.gif` again | `make gif` |
+| Tag and publish a release with binaries | `make release VERSION=x.y.z` |
 
 Run `make` to list every target.
 

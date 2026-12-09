@@ -1,0 +1,41 @@
+name: release
+
+# Builds a native binary for each platform and attaches it to the release `make release` creates.
+# Run it by hand to build the binaries as workflow artifacts without a release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: macos-latest, target: darwin-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npx scriptc build ram.ts -o build/ram
+      - run: ./build/ram --help
+      - run: tar -czf ram-${{ matrix.target }}.tar.gz -C build ram
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ram-${{ matrix.target }}
+          path: ram-${{ matrix.target }}.tar.gz
+      - if: github.event_name == 'release'
+        run: gh release upload "${{ github.event.release.tag_name }}" ram-${{ matrix.target }}.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

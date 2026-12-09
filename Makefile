@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help deps dev demo test build run run-demo install uninstall gif clean
+.PHONY: help deps dev demo test build run run-demo install uninstall gif release clean
 
 BIN := build/ram
 # Where `make install` puts the binary: ~/.local/bin unless PREFIX says otherwise.
@@ -53,6 +53,9 @@ gif: node_modules ## Record assets/ram.gif from --demo (needs Pillow and ffmpeg)
 	GIF_FONT=$(GIF_FONT) GIF_FONT_BOLD=$(GIF_FONT_BOLD) python3 scripts/gif.py $(GIF_TMP)/frames.jsonl $(GIF_TMP)/png
 	ffmpeg -loglevel error -y -framerate 12 -i $(GIF_TMP)/png/f%04d.png -vf "palettegen=max_colors=128:stats_mode=diff" $(GIF_TMP)/palette.png
 	ffmpeg -loglevel error -y -framerate 12 -i $(GIF_TMP)/png/f%04d.png -i $(GIF_TMP)/palette.png -lavfi "paletteuse=dither=none:diff_mode=rectangle" -loop 0 assets/ram.gif
+
+release: node_modules ## Tag and publish a release: make release VERSION=x.y.z [DRY_RUN=1]
+	@DRY_RUN=$(DRY_RUN) scripts/release.sh "$(VERSION)"
 
 clean: ## Remove the build output
 	rm -rf build
