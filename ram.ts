@@ -426,8 +426,7 @@ function drawApps(frame: Frame, box: Rect, time: number, shown: number) {
   const sparkX = deltaX - 3 - sparkColumns
   const shareEnd = sparkColumns > 0 ? sparkX - 3 : deltaX - 3
   const usedEnd = shareEnd - 6
-  const barX = nameX + 16
-  const barColumns = usedEnd - 7 - 3 - barX
+  const barEnd = usedEnd - 10
 
   put(frame, nameX, area.y, "APP", MUTED)
   putRight(frame, usedEnd, area.y, "USED", MUTED)
@@ -445,11 +444,19 @@ function drawApps(frame: Frame, box: Rect, time: number, shown: number) {
   const at = order.findIndex((app) => app.name === selected)
   const list: Rect = { x: area.x, y: listY, columns: area.columns, rows: listRows }
 
+  const baseNameColumns = 15
   let scale = 1
+  let longestName = baseNameColumns
   for (const app of order) {
     scale = Math.max(scale, values.get(app.name)?.value ?? 0)
+    longestName = Math.max(longestName, widthOf(app.name))
   }
   scale *= 1.08
+  const nameAndBarColumns = barEnd - nameX
+  const nameLimit = Math.max(baseNameColumns, Math.floor((nameAndBarColumns * 2) / 3))
+  const nameColumns = Math.min(longestName, nameLimit, nameAndBarColumns)
+  const barX = nameX + nameColumns + 1
+  const barColumns = barEnd - barX
   const selectedY = Math.round(selectionRow.update(frame))
   if (selectedY >= 0 && selectedY < listRows) {
     paint(frame, { x: area.x, y: listY + selectedY, columns: area.columns, rows: 1 }, { bg: SELECTED })
@@ -468,7 +475,7 @@ function drawApps(frame: Frame, box: Rect, time: number, shown: number) {
     const warm = heat.get(app.name)?.value ?? 0
 
     put(frame, area.x + 1, y, "■", app.color, bg)
-    text(frame, nameX, y, truncate(app.name, 15), { fg: app.group ? MUTED : FG, bg, bold: app.name === selected }, list)
+    text(frame, nameX, y, truncate(app.name, nameColumns), { fg: app.group ? MUTED : FG, bg, bold: app.name === selected }, list)
 
     if (barColumns > 2) {
       const filled = Math.max(0, Math.min(barColumns, (value / scale) * barColumns))

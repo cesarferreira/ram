@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createTestApp } from "tui"
-import { keys, replay, view } from "../ram.ts"
-import { APPS, HIGH, loadOf, TOTAL, usedAt } from "../sim.ts"
+import { keys, replay, use, view } from "../ram.ts"
+import { APPS, createScenario, HIGH, loadOf, TOTAL, usedAt } from "../sim.ts"
 
 function run(ms: number, app: ReturnType<typeof createTestApp>) {
   for (let at = 0; at < ms; at += 33) {
@@ -51,4 +51,21 @@ test("a small terminal drops the chart and folds the apps that don't fit into ot
   // Everything below Cursor, plus the scenario's own "other", is folded into one row.
   assert.match(screen, /■ other\s+─+\s+5\.3\d GB/)
   assert.match(screen, /INSPECT {3}\S/)
+})
+
+test("app names borrow space from the bars and fit beside the memory figures on resize", (t) => {
+  t.after(() => use(createScenario()))
+  use({
+    ...createScenario(),
+    total: 64,
+    apps: () => [{ name: "com.apple.WebKit.WebContent", color: "#5fb98a", processes: 1 }],
+    value: () => 15.85,
+    used: () => 31.7,
+    largest: () => 15.85,
+  })
+  const app = createTestApp({ columns: 105, rows: 24, fps: 30, view, keys })
+  assert.match(run(1000, app), /■ com\.apple\.WebKit\.WebContent +─+ +15\.85 GB +50%/)
+
+  app.resize(50, 24)
+  assert.match(app.screen().join("\n"), /■ com\.apple\.[\w.]*… +15\.85 GB +50%/)
 })

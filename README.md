@@ -58,7 +58,7 @@ Docker Desktop            1.98 GB    12%   ·..˙˙·····.     ·
 Cursor                    1.87 GB    11%   ..·˙˙·.....     ·
 ```
 
-The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
+The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. Long app names use some of the space reserved for memory bars when the panel is wide enough. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
 
 To watch the scripted scenario from the GIF, run `ram --demo`.
 
