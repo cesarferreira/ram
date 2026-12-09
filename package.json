@@ -1,0 +1,17 @@
+{
+  "name": "ram",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "See which app is eating your memory, as it happens",
+  "license": "MIT",
+  "bin": { "ram": "./ram.ts" },
+  "scripts": {
+    "dev": "node ram.ts",
+    "build": "scriptc build ram.ts -o build/ram",
+    "test": "node --test test/*.test.ts"
+  },
+  "engines": { "node": ">=24" },
+  "dependencies": { "tui": "0.4.1" },
+  "devDependencies": { "scriptc": "^0.5.1" }
+}
