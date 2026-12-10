@@ -1,41 +1,92 @@
-name: release
+name: Release
 
-# Builds a native binary for each platform and attaches it to the release `make release` creates.
-# Run it by hand to build the binaries as workflow artifacts without a release.
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux-x64 }
-          - { os: ubuntu-24.04-arm, target: linux-arm64 }
-          - { os: macos-latest, target: darwin-arm64 }
-    runs-on: ${{ matrix.os }}
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-26.04
+            asset: linux-x64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-26.04-arm
+            asset: linux-arm64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            asset: darwin-arm64
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm test
-      - run: npx scriptc build ram.ts -o build/ram
-      - run: ./build/ram --help
-      - run: tar -czf ram-${{ matrix.target }}.tar.gz -C build ram
-      - uses: actions/upload-artifact@v4
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          name: ram-${{ matrix.target }}
-          path: ram-${{ matrix.target }}.tar.gz
-      - if: github.event_name == 'release'
-        run: gh release upload "${{ github.event.release.tag_name }}" ram-${{ matrix.target }}.tar.gz --clobber
-        env:
-          GH_TOKEN: ${{ github.token }}
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar czf ../../../ram-${{ matrix.asset }}.tar.gz ram
+          cd ../../..
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ram-${{ matrix.asset }}
+          path: ram-${{ matrix.asset }}.*
+
+  release:
+    name: Release
+    needs: build
+    if: always() && needs.build.result != 'cancelled'
+    runs-on: ubuntu-26.04
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes
+        id: git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -la artifacts/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          body: ${{ steps.git-cliff.outputs.content }}
