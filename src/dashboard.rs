@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 
 const BG: Color = hex(0x0b0f10);
 const FG: Color = hex(0xd5d9d6);
@@ -225,6 +226,9 @@ pub struct Dashboard {
     notice: Option<Notice>,
     // The last frame's time, for notices raised by keys between frames.
     last_now: f64,
+    // A newer release, once the background check finds one.
+    updates: Option<Receiver<String>>,
+    newer: Option<String>,
 }
 
 impl Dashboard {
@@ -251,6 +255,8 @@ impl Dashboard {
             terminated: HashSet::new(),
             notice: None,
             last_now: 0.0,
+            updates: None,
+            newer: None,
         };
         dashboard.replay();
         dashboard
@@ -266,6 +272,11 @@ impl Dashboard {
     fn with_sender(mut self, send: Sender) -> Self {
         self.send = send;
         self
+    }
+
+    /// Shows a banner in the header when `newer` sends the version of a newer release.
+    pub fn watch_updates(&mut self, newer: Receiver<String>) {
+        self.updates = Some(newer);
     }
 
     pub fn replay(&mut self) {
@@ -450,7 +461,7 @@ impl Dashboard {
         let title = format!("/  {} · {} GB", self.source.machine(), self.total_label());
         x = Self::put(c, x + 2, area.y, &title, MUTED, BG);
         if self.source.live() {
-            Self::put(c, x + 3, area.y, "live", GREEN, BG);
+            x = Self::put(c, x + 3, area.y, "live", GREEN, BG);
         }
         let load = load_of(self.source.used(time) / self.source.total());
         let color = load_color(load);
@@ -461,6 +472,19 @@ impl Dashboard {
             0.55 + 0.45 * (now / 260.0).sin()
         };
         let end = area.x + area.columns;
+        if let Some(newer) = &self.newer {
+            // Between the title and the load: the whole banner, just the version, or nothing.
+            let room = end - width_of(&label) - 4 - (x + 3);
+            let version = format!("new version {newer}");
+            let hint = " · run ram update";
+            if width_of(&version) <= room {
+                let at = Self::put(c, x + 3, area.y, &version, YELLOW, BG);
+                if width_of(&version) + width_of(hint) <= room {
+                    let at = Self::put(c, at, area.y, " · run ", MUTED, BG);
+                    Self::put(c, at, area.y, "ram update", FG, BG);
+                }
+            }
+        }
         Self::put(c, end - width_of(&label), area.y, &label, color, BG);
         Self::put(
             c,
@@ -1069,6 +1093,12 @@ impl Dashboard {
             self.reveal.to(1.0);
         }
         self.last_now = now;
+        if self.newer.is_none() {
+            self.newer = self
+                .updates
+                .as_ref()
+                .and_then(|newer| newer.try_recv().ok());
+        }
         let time = (now - self.started) / 1000.0;
         self.source.tick(time);
         self.track(time, now);
@@ -1704,5 +1734,48 @@ mod tests {
         demo.press(Key::Char('x'));
         assert!(footer(&demo).contains("not in --demo"), "{}", footer(&demo));
         assert!(sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_newer_release_shows_in_the_header() {
+        let mut app = TestApp::new(Box::new(Scenario::new()), 130, 40);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.dashboard.watch_updates(receiver);
+        let before = app.run(100.0);
+        assert!(!before.contains("new version"), "{before}");
+        sender.send("9.9.9".to_string()).unwrap();
+        let header = app
+            .run(100.0)
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            header.contains("new version 9.9.9 · run ram update"),
+            "{header}"
+        );
+        assert!(header.trim_end().ends_with("● NOMINAL"), "{header}");
+
+        // Less room: just the version. Too little: nothing, never half a word.
+        app.resize(80, 24);
+        let header = screen(&app.buffer)
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            header.contains("new version 9.9.9") && !header.contains("ram update"),
+            "{header}"
+        );
+        app.resize(60, 24);
+        let header = screen(&app.buffer)
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            !header.contains("new") && header.trim_end().ends_with("● NOMINAL"),
+            "{header}"
+        );
     }
 }
