@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const REPO: &str = "https://github.com/cesarferreira/ram";
 const CRATE: &str = "ram-cli";
-// How long a found version is trusted before asking GitHub again, in seconds.
+// How long "no newer release" is trusted before asking GitHub again, in seconds.
 const DAY: u64 = 24 * 60 * 60;
 
 pub fn current() -> &'static str {
@@ -80,12 +80,31 @@ fn cache_path() -> Option<PathBuf> {
     Some(base.join("ram").join("latest-version"))
 }
 
-/// The version in a cache file written by `remember`, while it's less than a day old.
-pub fn parse_cache(text: &str, now: u64) -> Option<String> {
-    let (stamp, version) = text.trim().split_once(' ')?;
-    let stamp: u64 = stamp.parse().ok()?;
-    parse_version(version)?;
-    (now.saturating_sub(stamp) < DAY).then(|| version.to_string())
+/// What the cache file written by `remember` already answers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cached {
+    /// A newer release than this one: no need to ask again until ram is updated.
+    Newer(String),
+    /// Nothing newer, as of less than a day ago.
+    UpToDate,
+    /// Nothing usable: ask GitHub.
+    Ask,
+}
+
+pub fn read_cache(text: Option<&str>, now: u64, current: &str) -> Cached {
+    let Some((stamp, version)) = text.and_then(|text| text.trim().split_once(' ')) else {
+        return Cached::Ask;
+    };
+    let (Ok(stamp), Some(_)) = (stamp.parse::<u64>(), parse_version(version)) else {
+        return Cached::Ask;
+    };
+    if is_newer(version, current) {
+        Cached::Newer(version.to_string())
+    } else if now.saturating_sub(stamp) < DAY {
+        Cached::UpToDate
+    } else {
+        Cached::Ask
+    }
 }
 
 fn remember(version: &str) {
@@ -97,16 +116,18 @@ fn remember(version: &str) {
     }
 }
 
-fn latest_cached_or_fetched() -> Option<String> {
-    let cached = cache_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| parse_cache(&text, now()));
-    if cached.is_some() {
-        return cached;
+/// A newer release than this one, from the cache when it knows, else from GitHub.
+fn newer_release() -> Option<String> {
+    let text = cache_path().and_then(|path| fs::read_to_string(path).ok());
+    match read_cache(text.as_deref(), now(), current()) {
+        Cached::Newer(version) => Some(version),
+        Cached::UpToDate => None,
+        Cached::Ask => {
+            let latest = latest_from_github()?;
+            remember(&latest);
+            is_newer(&latest, current()).then_some(latest)
+        }
     }
-    let latest = latest_from_github()?;
-    remember(&latest);
-    Some(latest)
 }
 
 /// Looks for a newer release on a background thread: the receiver gets its version, if there is
@@ -117,10 +138,8 @@ pub fn spawn_check() -> Option<Receiver<String>> {
     }
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        if let Some(latest) =
-            latest_cached_or_fetched().filter(|latest| is_newer(latest, current()))
-        {
-            let _ = sender.send(latest);
+        if let Some(newer) = newer_release() {
+            let _ = sender.send(newer);
         }
     });
     Some(receiver)
@@ -294,13 +313,27 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_version_is_trusted_for_a_day() {
+    fn a_known_newer_release_is_never_asked_for_again_until_ram_is_updated() {
+        // Found a month ago and still not installed: show it without asking.
+        let month = 30 * DAY;
+        let newer = read_cache(Some("1000 0.5.0\n"), 1000 + month, "0.3.0");
+        assert_eq!(newer, Cached::Newer("0.5.0".into()));
+        // Up to date: trusted for a day, then asked again.
         assert_eq!(
-            parse_cache("1000 0.5.0\n", 1000 + DAY - 1).as_deref(),
-            Some("0.5.0")
+            read_cache(Some("1000 0.3.0"), 1000 + DAY - 1, "0.3.0"),
+            Cached::UpToDate
         );
-        assert_eq!(parse_cache("1000 0.5.0\n", 1000 + DAY), None);
-        assert_eq!(parse_cache("nonsense", 1000), None);
+        assert_eq!(
+            read_cache(Some("1000 0.3.0"), 1000 + DAY, "0.3.0"),
+            Cached::Ask
+        );
+        // Updated to what the cache knows: that counts as up to date for a day.
+        assert_eq!(
+            read_cache(Some("1000 0.5.0"), 1000, "0.5.0"),
+            Cached::UpToDate
+        );
+        assert_eq!(read_cache(Some("nonsense"), 1000, "0.3.0"), Cached::Ask);
+        assert_eq!(read_cache(None, 1000, "0.3.0"), Cached::Ask);
     }
 
     #[test]

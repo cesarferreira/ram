@@ -48,7 +48,7 @@ make install
 
 When a newer release is out, the header says so: `new version 0.4.0 · run ram update`. `ram update` upgrades ram the way it was installed: with `cargo install ram-cli` if it came from crates.io, by replacing the binary with the new release if it came from a release download or `make install`, and by printing the steps if it was built from a checkout with `cargo install --path`.
 
-The check asks GitHub at most once a day, in the background, with `curl`, and caches the answer in `~/.cache/ram`. Set `RAM_NO_UPDATE_CHECK=1` to turn it off.
+The check runs in the background with `curl` and caches the answer in `~/.cache/ram`. Once it knows about a newer release, it doesn't ask GitHub again until you update; while you're up to date, it asks at most once a day. Set `RAM_NO_UPDATE_CHECK=1` to turn it off.
 
 ## Quickstart
 
