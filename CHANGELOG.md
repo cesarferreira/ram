@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 ### 💼 Other
 
 - Better spacing
+- Publish to crates.io as ram-cli
 
 ### ⚡ Performance
 

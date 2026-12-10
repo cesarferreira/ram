@@ -20,10 +20,12 @@ Your machine slows down and you want to know why. `ram` shows how much memory is
 
 ## Install
 
-Download the binary for your platform from the [latest release](https://github.com/cesarferreira/ram/releases/latest). There are builds for `darwin-arm64`, `linux-x64` and `linux-arm64`:
+Download the binary for your platform from the [latest release](https://github.com/cesarferreira/ram/releases/latest). There are builds for Apple Silicon Macs (`darwin-arm64`) and Linux (`linux-x64`, `linux-arm64`). This picks the right one and puts it in `~/.local/bin`:
 
 ```bash
-curl -fsSL https://github.com/cesarferreira/ram/releases/latest/download/ram-darwin-arm64.tar.gz | tar -xz -C ~/.local/bin
+os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/cesarferreira/ram/releases/latest/download/ram-$os-$arch.tar.gz" | tar -xz -C ~/.local/bin
 ```
 
 Or install it from [crates.io](https://crates.io/crates/ram-cli) with Cargo. The crate is called `ram-cli` because `ram` was taken; the command is still `ram`:
