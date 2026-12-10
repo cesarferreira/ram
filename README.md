@@ -42,7 +42,7 @@ cd ram
 make install
 ```
 
-`make install` builds a release binary and copies it to `~/.local/bin/ram`. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. `cargo install --path .` works too.
+`make install` builds a release binary and copies it to `~/.local/bin/ram`. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. `make install-release` installs it with `cargo install` instead, into `~/.cargo/bin`.
 
 ### Updating
 

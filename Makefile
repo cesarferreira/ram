@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help dev demo build build-release run install uninstall test ci check fmt lint gif release patch minor major clean
+.PHONY: help dev demo build build-release run install install-release uninstall test ci check fmt lint gif release patch minor major clean
 
 # Cargo's output directory: ./target unless CARGO_TARGET_DIR moves it.
 CARGO_TARGET_DIR ?= target
@@ -14,7 +14,7 @@ GIF_TMP := $(CARGO_TARGET_DIR)/ram-gif
 LEVEL ?= minor
 
 help: ## List the targets
-	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  \033[1m%-13s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  \033[1m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 dev: ## Show this machine's memory (debug build)
 	cargo run
@@ -35,6 +35,9 @@ install: build-release ## Install the binary to ~/.local/bin (or PREFIX=/usr/loc
 	install -d $(BINDIR)
 	install -m 755 $(BIN) $(BINDIR)/ram
 	@echo "installed $(BINDIR)/ram"
+
+install-release: ## Install the release binary with cargo install, to ~/.cargo/bin
+	CARGO_INCREMENTAL=0 cargo install --path . --locked --force
 
 uninstall: ## Remove the installed binary
 	rm -f $(BINDIR)/ram
