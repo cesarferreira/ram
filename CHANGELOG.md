@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.1] - 2026-12-10
+
+### 🐛 Bug Fixes
+
+- Group Firefox helpers on Linux
 ## [0.4.0] - 2026-12-10
 
 ### 🚀 Features
