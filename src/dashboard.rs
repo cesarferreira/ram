@@ -640,11 +640,15 @@ impl Dashboard {
         let mut scale: f64 = 1.0;
         let mut longest_name = base_name_columns;
         for app in &self.order {
-            scale = scale.max(
-                self.values
-                    .get(&app.name)
-                    .map_or(0.0, |spring| spring.value),
-            );
+            // Bars scale to the largest app. "other" and "system" can hold more than any one app,
+            // and would squash every bar; their bars stop at full width instead.
+            if !app.group {
+                scale = scale.max(
+                    self.values
+                        .get(&app.name)
+                        .map_or(0.0, |spring| spring.value),
+                );
+            }
             longest_name = longest_name.max(width_of(&app.name));
         }
         scale *= 1.08;
@@ -1249,5 +1253,98 @@ mod tests {
 
     fn screen_of(app: &TestApp) -> String {
         screen(&app.buffer)
+    }
+
+    /// Apps holding fixed amounts, in GB, with no history.
+    struct Fixed(Vec<(AppInfo, f64)>, Vec<AppInfo>);
+
+    impl Fixed {
+        fn new(apps: &[(&str, f64, bool)]) -> Self {
+            let rows: Vec<(AppInfo, f64)> = apps
+                .iter()
+                .map(|&(name, gb, group)| {
+                    let info = AppInfo {
+                        name: name.into(),
+                        color: hex(0x5fb98a),
+                        processes: 1,
+                        group,
+                    };
+                    (info, gb)
+                })
+                .collect();
+            let infos = rows.iter().map(|(info, _)| info.clone()).collect();
+            Self(rows, infos)
+        }
+    }
+
+    impl Source for Fixed {
+        fn live(&self) -> bool {
+            false
+        }
+        fn machine(&self) -> &str {
+            "test"
+        }
+        fn total(&self) -> f64 {
+            32.0
+        }
+        fn apps(&self) -> &[AppInfo] {
+            &self.1
+        }
+        fn value(&self, name: &str, _: f64) -> f64 {
+            self.0
+                .iter()
+                .find(|(info, _)| info.name == name)
+                .map_or(0.0, |(_, gb)| *gb)
+        }
+        fn used(&self, _: f64) -> f64 {
+            self.0.iter().map(|(_, gb)| gb).sum()
+        }
+        fn largest(&self, name: &str, time: f64) -> f64 {
+            self.value(name, time)
+        }
+        fn trend(&self, _: &str, _: f64) -> Option<Trend> {
+            None
+        }
+    }
+
+    /// How many cells of the bar on `name`'s row are drawn in `color`.
+    fn bar_cells(app: &TestApp, name: &str, color: Color) -> usize {
+        let area = app.buffer.area;
+        let y = (0..area.height)
+            .find(|&y| {
+                screen(&app.buffer)
+                    .lines()
+                    .nth(y as usize)
+                    .is_some_and(|line| line.contains(&format!("■ {name} ")))
+            })
+            .expect("the app's row");
+        (0..area.width)
+            .filter(|&x| {
+                let cell = &app.buffer[(x, y)];
+                cell.fg == color && matches!(cell.symbol(), "─" | "╴")
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_large_other_does_not_squash_the_app_bars() {
+        let source = Fixed::new(&[
+            ("Ardia", 2.0, false),
+            ("Slack", 1.0, false),
+            ("other", 13.0, true),
+        ]);
+        let mut app = TestApp::new(Box::new(source), 130, 40);
+        app.run(3000.0);
+        let green = hex(0x5fb98a);
+        let ardia = bar_cells(&app, "Ardia", green);
+        let slack = bar_cells(&app, "Slack", green);
+        let other = bar_cells(&app, "other", DIM);
+        // The largest app's bar takes nearly the whole width (the scale keeps 8% headroom), the
+        // next app half of it, and "other" stops at full width.
+        assert!(ardia * 100 >= other * 90, "ardia {ardia} of {other}");
+        assert!(
+            slack.abs_diff(ardia / 2) <= 1,
+            "slack {slack}, ardia {ardia}"
+        );
     }
 }
