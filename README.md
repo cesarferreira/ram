@@ -26,6 +26,12 @@ Download the binary for your platform from the [latest release](https://github.c
 curl -fsSL https://github.com/cesarferreira/ram/releases/latest/download/ram-darwin-arm64.tar.gz | tar -xz -C ~/.local/bin
 ```
 
+Or install it from [crates.io](https://crates.io/crates/ram-cli) with Cargo. The crate is called `ram-cli` because `ram` was taken; the command is still `ram`:
+
+```bash
+cargo install ram-cli
+```
+
 Or build it from source with a Rust toolchain:
 
 ```bash
@@ -74,7 +80,7 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 | Install or remove the binary | `make install` / `make uninstall` |
 | Run the tests | `make test` |
 | Record `assets/ram.gif` again | `make gif` |
-| Tag and publish a release with binaries | `make patch` / `make minor` / `make major` (needs `cargo-release` and `git-cliff`) |
+| Publish to crates.io and tag a release with binaries | `make patch` / `make minor` / `make major` (needs `cargo-release`, `git-cliff` and `cargo login`) |
 
 Run `make` to list every target.
 

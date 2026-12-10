@@ -62,7 +62,7 @@ gif: build-release ## Record assets/ram.gif from --demo (needs Pillow and ffmpeg
 	ffmpeg -loglevel error -y -framerate 12 -i $(GIF_TMP)/png/f%04d.png -vf "palettegen=max_colors=128:stats_mode=diff" $(GIF_TMP)/palette.png
 	ffmpeg -loglevel error -y -framerate 12 -i $(GIF_TMP)/png/f%04d.png -i $(GIF_TMP)/palette.png -lavfi "paletteuse=dither=none:diff_mode=rectangle" -loop 0 assets/ram.gif
 
-release: ## Bump, regenerate CHANGELOG.md, tag and push (LEVEL=patch|minor|major; needs cargo-release + git-cliff)
+release: ## Bump, regenerate CHANGELOG.md, publish to crates.io, tag and push (LEVEL=patch|minor|major; needs cargo-release + git-cliff)
 	cargo release $(LEVEL) --execute --no-confirm
 
 patch: ## Release the next patch version: 0.2.0 -> 0.2.1
