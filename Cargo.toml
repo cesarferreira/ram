@@ -1,5 +1,5 @@
 [package]
-name = "ram"
+name = "ram-cli"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
@@ -7,6 +7,11 @@ description = "See which app is eating your memory, as it happens"
 license = "MIT"
 authors = ["Cesar Ferreira"]
 repository = "https://github.com/cesarferreira/ram"
+readme = "README.md"
+keywords = ["memory", "monitor", "tui", "ram", "top"]
+categories = ["command-line-utilities", "visualization"]
+# Only what building it needs: the GIF, CI and scripts stay on GitHub.
+include = ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [[bin]]
 name = "ram"

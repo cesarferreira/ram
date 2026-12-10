@@ -1,8 +1,11 @@
 sign-commit = false
 sign-tag = false
-publish = false
+# Publishes ram-cli to crates.io with your `cargo login` token, before tagging.
+publish = true
 push = true
 tag-name = "v{{version}}"
+# Release only from main, never from a feature branch.
+allow-branch = ["main"]
 
 # Regenerate CHANGELOG.md with git-cliff inside cargo-release's release commit.
 # --tag treats the not-yet-tagged commits as belonging to the version being released.
