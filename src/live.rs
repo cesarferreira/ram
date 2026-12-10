@@ -199,14 +199,23 @@ pub fn sample_of(
 mod system {
     use super::{Holdings, Tally, linux_name, meminfo_field, parse_meminfo};
     use anyhow::{Context, Result};
+    use std::collections::HashSet;
     use std::fs;
+    use std::path::Path;
+
+    const FIREFOX: &str = "Firefox";
 
     /// What each app holds, from every process's `statm` in /proc.
     pub fn apps() -> Result<Holdings> {
         // SAFETY: sysconf only reads a system constant.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
-        let mut tally = Tally::default();
-        for entry in fs::read_dir("/proc").context("couldn't read /proc")? {
+        apps_in(Path::new("/proc"), page)
+    }
+
+    pub(super) fn apps_in(proc: &Path, page: f64) -> Result<Holdings> {
+        let mut processes = Vec::new();
+        let mut firefox_dirs = HashSet::new();
+        for entry in fs::read_dir(proc).context("couldn't read /proc")? {
             let Ok(entry) = entry else {
                 continue;
             };
@@ -240,19 +249,47 @@ mod system {
                 continue;
             };
             let comm = comm.trim_end_matches('\n');
-            let name = if comm.len() < super::COMM {
-                comm.to_string()
-            } else {
-                let exe = fs::read_link(dir.join("exe"))
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned());
-                let argv0 = fs::read(dir.join("cmdline")).ok().map(|line| {
-                    let first = line.split(|&byte| byte == 0).next().unwrap_or_default();
-                    String::from_utf8_lossy(first).into_owned()
-                });
-                linux_name(comm, exe.as_deref(), argv0.as_deref())
+            let exe = fs::read_link(dir.join("exe")).ok();
+            let exe_name = exe
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .map(|name| name.strip_suffix(" (deleted)").unwrap_or(name));
+            let install_dir = exe.as_deref().and_then(Path::parent);
+            let name = match exe_name {
+                Some("firefox" | "firefox-bin" | "firefox-esr") => {
+                    if let Some(install_dir) = install_dir {
+                        firefox_dirs.insert(install_dir.to_path_buf());
+                    }
+                    FIREFOX.to_owned()
+                }
+                _ if comm.len() < super::COMM => comm.to_owned(),
+                _ => {
+                    let exe = exe.as_deref().map(Path::to_string_lossy);
+                    let argv0 = fs::read(dir.join("cmdline")).ok().map(|line| {
+                        let first = line.split(|&byte| byte == 0).next().unwrap_or_default();
+                        String::from_utf8_lossy(first).into_owned()
+                    });
+                    linux_name(comm, exe.as_deref(), argv0.as_deref())
+                }
             };
-            tally.add(name, pid, pages * page);
+            let crash_dir = if exe_name == Some("crashhelper") {
+                install_dir.map(Path::to_path_buf)
+            } else {
+                None
+            };
+            processes.push((name, pid, pages * page, crash_dir));
+        }
+
+        // A crash helper may be listed before Firefox, and other Gecko apps also ship one.
+        let mut tally = Tally::default();
+        for (name, pid, bytes, crash_dir) in processes {
+            let name = if crash_dir.is_some_and(|dir| firefox_dirs.contains(&dir)) {
+                FIREFOX.to_owned()
+            } else {
+                name
+            };
+            tally.add(name, pid, bytes);
         }
         Ok(tally.apps)
     }
@@ -683,6 +720,53 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
+
+    #[test]
+    fn firefox_helpers_count_toward_one_app() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let proc = std::env::temp_dir().join(format!("ram-firefox-test-{}", std::process::id()));
+        fs::create_dir(&proc).unwrap();
+        let processes = [
+            (100, "crashhelper", "/opt/firefox/crashhelper"),
+            (101, "firefox-bin", "/opt/firefox/firefox-bin"),
+            (102, "forkserver", "/opt/firefox/firefox-bin"),
+            (103, "WebExtensions", "/opt/firefox/firefox-bin"),
+            (104, "RDD Process", "/opt/firefox/firefox-bin"),
+            (105, "Utility Process", "/opt/firefox/firefox-bin"),
+            (106, "Isolated Web Co", "/opt/firefox/firefox-bin (deleted)"),
+            (107, "Utility Process", "/opt/other/utility"),
+            (108, "crashhelper", "/opt/other/crashhelper"),
+            (109, "firefox-esr", "/usr/lib/firefox-esr/firefox-esr"),
+            (110, "firefox", "/usr/lib/firefox/firefox"),
+            (111, "forkserver", ""),
+        ];
+        for (pid, comm, exe) in processes {
+            let dir = proc.join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("statm"), format!("1000 {pid} 0 0 0 0 0\n")).unwrap();
+            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            if !exe.is_empty() {
+                symlink(exe, dir.join("exe")).unwrap();
+            }
+        }
+
+        let apps = system::apps_in(&proc, 4096.0);
+        fs::remove_dir_all(proc).unwrap();
+        let apps: HashMap<_, _> = apps.unwrap().into_iter().collect();
+        assert!(apps.contains_key("Firefox"), "{apps:?}");
+        let firefox = &apps["Firefox"];
+        let mut pids = firefox.pids.clone();
+        pids.sort_unstable();
+        assert_eq!(pids, [100, 101, 102, 103, 104, 105, 106, 109, 110]);
+        assert_eq!(firefox.processes, 9);
+        assert_eq!(firefox.bytes, pids.iter().sum::<u32>() as f64 * 4096.0);
+        assert_eq!(firefox.largest, 110.0 * 4096.0);
+        assert_eq!(apps["Utility Process"].pids, [107]);
+        assert_eq!(apps["crashhelper"].pids, [108]);
+        assert_eq!(apps["forkserver"].pids, [111]);
+    }
 
     #[test]
     fn a_running_process_is_listed_with_its_pid_and_sigterm_ends_it() {
