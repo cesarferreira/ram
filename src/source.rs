@@ -59,6 +59,11 @@ pub trait Source {
     fn pids(&self, _name: &str) -> &[u32] {
         &[]
     }
+    /// Its CPU use at `time`, in percent of one core, or None when unknown: before a live source has
+    /// two samples, and for "system".
+    fn cpu(&self, _name: &str, _time: f64) -> Option<f64> {
+        None
+    }
     /// Called every frame: a live source samples here.
     fn tick(&mut self, _time: f64) {}
 }

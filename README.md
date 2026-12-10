@@ -64,13 +64,13 @@ MEMORY  /  macbook-pro · 18 GB   live                                ● HIGH
 USED              FREE            LOAD            TOP APP
 16.4 GB of 18     1.6 GB          high 91%        Google Chrome 35% of used
 
-APP                          USED  SHARE   LAST 4 S        Δ
-Google Chrome             5.67 GB    35%   ........·˙˙   ▲ +2.3
-Docker Desktop            1.98 GB    12%   ·..˙˙·····.     ·
-Cursor                    1.87 GB    11%   ..·˙˙·.....     ·
+APP                          USED  SHARE   CPU   LAST 4 S        Δ
+Google Chrome             5.67 GB    35%  124%   ........·˙˙   ▲ +2.3
+Docker Desktop            1.98 GB    12%   14%   ·..˙˙·····.     ·
+Cursor                    1.87 GB    11%   22%   ..·˙˙·.....     ·
 ```
 
-The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. Long app names use some of the space reserved for memory bars when the panel is wide enough. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
+The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. **CPU** is how hard the app is working, in percent of one core like `top`, so a busy app can go past 100%. The column is dropped when the panel is too narrow for it. Long app names use some of the space reserved for memory bars when the panel is wide enough. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
 
 To watch the scripted scenario from the GIF, run `ram --demo`.
 
@@ -101,6 +101,7 @@ Run `make` to list every target.
 - **Used** comes from the kernel's page counts on macOS (the ones `vm_stat` prints), counted the way Activity Monitor does: app memory, wired memory and compressed memory. On Linux it is `MemTotal − MemAvailable` from `/proc/meminfo`.
 - **Apps** come from `/proc` on Linux, read directly without starting another process. On macOS they come from `ps`, which runs as root there and so can see root-owned processes such as `WindowServer`. On macOS, every process inside an `.app` bundle counts toward that app. The list fills the panel, largest first, and the apps that don't fit are grouped as `other`.
 - **system** is memory in use that no process accounts for: the kernel, wired memory and caches.
+- **CPU** is the CPU time an app's processes used since the sample before, from `/proc/<pid>/stat` on Linux and the `time` column of `ps` on macOS. It shows from the second sample on, and a process counts from its second sample. Rows stay sorted by memory, so a busy app that holds little memory sits in `other`.
 - App sizes are resident memory (RSS). A page shared between processes counts once for each of them, so the apps can add up to more than **used**. When they do, `system` shows 0.
 
 ## Beyond the basics

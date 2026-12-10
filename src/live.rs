@@ -27,6 +27,8 @@ pub struct Holding {
     pub largest: f64,
     /// Its processes' IDs, so the dashboard can signal them.
     pub pids: Vec<u32>,
+    /// The CPU time each of those processes has used so far, in seconds, in the same order.
+    pub cpu: Vec<f64>,
 }
 
 /// Apps by name, in the order their first process was seen.
@@ -41,7 +43,7 @@ struct Tally {
 
 impl Tally {
     /// Counts process `pid` toward `name`; processes holding nothing are left out.
-    fn add(&mut self, name: String, pid: u32, bytes: f64) {
+    fn add(&mut self, name: String, pid: u32, bytes: f64, cpu: f64) {
         if bytes <= 0.0 {
             return;
         }
@@ -55,6 +57,7 @@ impl Tally {
         app.processes += 1;
         app.largest = app.largest.max(bytes);
         app.pids.push(pid);
+        app.cpu.push(cpu);
     }
 }
 
@@ -64,6 +67,8 @@ pub struct Sample {
     pub used: f64,
     pub values: HashMap<String, f64>,
     pub largest: HashMap<String, f64>,
+    /// Each app's CPU use since the sample before, in percent of one core. Empty for the first.
+    pub cpu: HashMap<String, f64>,
 }
 
 /// The app a command belongs to: on macOS the outermost `.app` bundle in its path, so Chrome's
@@ -81,8 +86,8 @@ pub fn app_of(command: &str) -> String {
     }
 }
 
-/// `ps -A -o pid=,rss=,comm=` output, grouped by app. RSS is in KB; processes holding none are
-/// left out.
+/// `ps -A -o pid=,rss=,time=,comm=` output, grouped by app. RSS is in KB; processes holding none
+/// are left out.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_ps(output: &str) -> Holdings {
     let mut tally = Tally::default();
@@ -90,15 +95,51 @@ pub fn parse_ps(output: &str) -> Holdings {
         let Some((pid, rest)) = number_then_rest(line) else {
             continue;
         };
-        let Some((kb, command)) = number_then_rest(rest) else {
+        let Some((kb, rest)) = number_then_rest(rest) else {
+            continue;
+        };
+        let Some((time, command)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let (Some(cpu), command) = (parse_cpu_time(time), command.trim()) else {
             continue;
         };
         if command.is_empty() {
             continue;
         }
-        tally.add(app_of(command), pid as u32, kb as f64 * 1024.0);
+        tally.add(app_of(command), pid as u32, kb as f64 * 1024.0, cpu);
     }
     tally.apps
+}
+
+/// Seconds from a CPU time as `ps` prints it: `[[days-]hours:]minutes:seconds[.fraction]`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_cpu_time(text: &str) -> Option<f64> {
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.parse::<f64>().ok()?, clock),
+        None => (0.0, text),
+    };
+    let mut seconds = 0.0;
+    for part in clock.split(':') {
+        seconds = seconds * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(days * 86400.0 + seconds)
+}
+
+/// Each app's CPU use, in percent of one core, from the CPU time its processes used over the
+/// `seconds` since `before` was read. Processes that started since then aren't counted yet.
+pub fn cpu_of(apps: &Holdings, before: &HashMap<u32, f64>, seconds: f64) -> HashMap<String, f64> {
+    apps.iter()
+        .map(|(name, app)| {
+            let used: f64 = app
+                .pids
+                .iter()
+                .zip(&app.cpu)
+                .filter_map(|(pid, now)| Some((now - before.get(pid)?).max(0.0)))
+                .sum();
+            (name.clone(), used / seconds.max(0.001) * 100.0)
+        })
+        .collect()
 }
 
 /// A whole number at the start of `line`, and the trimmed text after it.
@@ -189,6 +230,7 @@ pub fn sample_of(
             used: used / GB,
             values,
             largest,
+            cpu: HashMap::new(),
         },
         listed,
         processes,
@@ -205,14 +247,28 @@ mod system {
 
     const FIREFOX: &str = "Firefox";
 
-    /// What each app holds, from every process's `statm` in /proc.
+    /// What each app holds, from every process's `statm` in /proc, and the CPU time from `stat`.
     pub fn apps() -> Result<Holdings> {
-        // SAFETY: sysconf only reads a system constant.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
-        apps_in(Path::new("/proc"), page)
+        // SAFETY: sysconf only reads system constants.
+        let (page, tick) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PAGESIZE) as f64,
+                libc::sysconf(libc::_SC_CLK_TCK) as f64,
+            )
+        };
+        apps_in(Path::new("/proc"), page, tick)
     }
 
-    pub(super) fn apps_in(proc: &Path, page: f64) -> Result<Holdings> {
+    /// Seconds of CPU a process has used, from its `stat`: user plus system time, in clock ticks.
+    pub(super) fn cpu_seconds(stat: &str, tick: f64) -> Option<f64> {
+        // The name in parentheses can hold spaces and parentheses: the fields start after the last.
+        let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
+        let user: f64 = fields.nth(11)?.parse().ok()?;
+        let system: f64 = fields.next()?.parse().ok()?;
+        Some((user + system) / tick.max(1.0))
+    }
+
+    pub(super) fn apps_in(proc: &Path, page: f64, tick: f64) -> Result<Holdings> {
         let mut processes = Vec::new();
         let mut firefox_dirs = HashSet::new();
         for entry in fs::read_dir(proc).context("couldn't read /proc")? {
@@ -278,18 +334,22 @@ mod system {
             } else {
                 None
             };
-            processes.push((name, pid, pages * page, crash_dir));
+            let cpu = fs::read_to_string(dir.join("stat"))
+                .ok()
+                .and_then(|stat| cpu_seconds(&stat, tick))
+                .unwrap_or(0.0);
+            processes.push((name, pid, pages * page, cpu, crash_dir));
         }
 
         // A crash helper may be listed before Firefox, and other Gecko apps also ship one.
         let mut tally = Tally::default();
-        for (name, pid, bytes, crash_dir) in processes {
+        for (name, pid, bytes, cpu, crash_dir) in processes {
             let name = if crash_dir.is_some_and(|dir| firefox_dirs.contains(&dir)) {
                 FIREFOX.to_owned()
             } else {
                 name
             };
-            tally.add(name, pid, bytes);
+            tally.add(name, pid, bytes, cpu);
         }
         Ok(tally.apps)
     }
@@ -323,10 +383,10 @@ mod system {
     // From <mach/host_info.h>; mach2 doesn't define it.
     const HOST_VM_INFO64: host_flavor_t = 4;
 
-    /// What each app holds, from `ps`.
+    /// What each app holds and the CPU time it used, from `ps`.
     pub fn apps() -> Result<Holdings> {
         let output = Command::new("ps")
-            .args(["-A", "-o", "pid=,rss=,comm="])
+            .args(["-A", "-o", "pid=,rss=,time=,comm="])
             .output()
             .context("couldn't run ps")?;
         if !output.status.success() {
@@ -434,6 +494,9 @@ pub struct Live {
     last: f64,
     // Each app's process IDs in the latest sample.
     pids: HashMap<String, Vec<u32>>,
+    // The CPU time each process had used at the latest sample, and when that was.
+    cpu: HashMap<u32, f64>,
+    cpu_at: Option<f64>,
     sender: Sender<Reading>,
     receiver: Receiver<Reading>,
 }
@@ -458,6 +521,8 @@ impl Live {
             busy: false,
             last: 0.0,
             pids: HashMap::new(),
+            cpu: HashMap::new(),
+            cpu_at: None,
             sender,
             receiver,
         };
@@ -475,7 +540,15 @@ impl Live {
     }
 
     fn record(&mut self, time: f64, used: f64, apps: &Holdings) {
-        let (sample, listed, processes) = sample_of(time, used, apps);
+        let (mut sample, listed, processes) = sample_of(time, used, apps);
+        if let Some(before) = self.cpu_at.filter(|before| time > *before) {
+            sample.cpu = cpu_of(apps, &self.cpu, time - before);
+        }
+        self.cpu = apps
+            .iter()
+            .flat_map(|(_, held)| held.pids.iter().copied().zip(held.cpu.iter().copied()))
+            .collect();
+        self.cpu_at = Some(time);
         self.samples.push(sample);
         while self.samples.len() > 2 && self.samples[1].time < time - KEEP {
             self.samples.remove(0);
@@ -559,6 +632,10 @@ impl Source for Live {
     fn pids(&self, name: &str) -> &[u32] {
         self.pids.get(name).map_or(&[], Vec::as_slice)
     }
+    fn cpu(&self, name: &str, time: f64) -> Option<f64> {
+        self.samples.last()?.cpu.get(name)?;
+        Some(self.at(time, |sample| sample.cpu.get(name).copied().unwrap_or(0.0)))
+    }
     fn tick(&mut self, time: f64) {
         while let Ok(reading) = self.receiver.try_recv() {
             self.busy = false;
@@ -609,12 +686,13 @@ mod tests {
     fn ps_output_is_grouped_by_app_skipping_processes_that_hold_nothing() {
         let apps = parse_ps(
             [
-                "  501  1048576 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                "  502  2097152 /Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
-                "  610   524288 /usr/local/bin/node",
-                "    2        0 kthreadd",
+                "  501  1048576   1:02.50 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "  502  2097152   0:00.25 /Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
+                "  610   524288   0:03.00 /usr/local/bin/node",
+                "    2        0   0:00.00 kthreadd",
                 "garbage",
                 "  611 garbage",
+                "  612   524288 garbage /usr/bin/broken",
             ]
             .join("\n")
             .as_str(),
@@ -626,10 +704,45 @@ mod tests {
                 processes: 2,
                 largest: 2.0 * GB,
                 pids: vec![501, 502],
+                cpu: vec![62.5, 0.25],
             })
         );
         assert_eq!(holding(&apps, "node").map(|app| app.bytes), Some(0.5 * GB));
         assert_eq!(holding(&apps, "kthreadd"), None);
+        assert_eq!(holding(&apps, "broken"), None);
+    }
+
+    #[test]
+    fn cpu_times_from_ps_are_read_in_seconds() {
+        assert_eq!(parse_cpu_time("0:00.25"), Some(0.25));
+        assert_eq!(parse_cpu_time("125:30.00"), Some(125.0 * 60.0 + 30.0));
+        assert_eq!(parse_cpu_time("01:02:03"), Some(3723.0));
+        assert_eq!(parse_cpu_time("2-01:00:00"), Some(2.0 * 86400.0 + 3600.0));
+        assert_eq!(parse_cpu_time("garbage"), None);
+    }
+
+    #[test]
+    fn cpu_use_is_the_cpu_time_each_app_used_since_the_sample_before() {
+        let app = |pids: Vec<u32>, cpu: Vec<f64>| Holding {
+            bytes: GB,
+            processes: pids.len() as u32,
+            largest: GB,
+            pids,
+            cpu,
+        };
+        let apps: Holdings = vec![
+            // 1.5 s over 2 s, on two cores: 75% of one core.
+            ("busy".into(), app(vec![1, 2], vec![11.0, 20.5])),
+            // A process started since the sample before isn't counted until the next one.
+            ("new".into(), app(vec![3], vec![4.0])),
+            // A reused pid with less CPU time than before never goes negative.
+            ("reused".into(), app(vec![4], vec![1.0])),
+        ];
+        let before = HashMap::from([(1, 10.0), (2, 20.0), (4, 9.0)]);
+        let cpu = cpu_of(&apps, &before, 2.0);
+        assert_eq!(cpu["busy"], 75.0);
+        assert_eq!(cpu["new"], 0.0);
+        assert_eq!(cpu["reused"], 0.0);
     }
 
     #[test]
@@ -703,6 +816,7 @@ mod tests {
                         processes: 1,
                         largest: bytes,
                         pids: vec![index],
+                        cpu: vec![0.0],
                     },
                 )
             })
@@ -752,7 +866,7 @@ mod linux_tests {
             }
         }
 
-        let apps = system::apps_in(&proc, 4096.0);
+        let apps = system::apps_in(&proc, 4096.0, 100.0);
         fs::remove_dir_all(proc).unwrap();
         let apps: HashMap<_, _> = apps.unwrap().into_iter().collect();
         assert!(apps.contains_key("Firefox"), "{apps:?}");
@@ -766,6 +880,26 @@ mod linux_tests {
         assert_eq!(apps["Utility Process"].pids, [107]);
         assert_eq!(apps["crashhelper"].pids, [108]);
         assert_eq!(apps["forkserver"].pids, [111]);
+    }
+
+    #[test]
+    fn cpu_time_is_user_plus_system_ticks_after_the_name() {
+        let stat = "42 (Web (Content) 1) S 1 42 42 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 9 0";
+        assert_eq!(system::cpu_seconds(stat, 100.0), Some(3.0));
+        assert_eq!(system::cpu_seconds("42 (cut", 100.0), None);
+    }
+
+    #[test]
+    fn a_busy_process_shows_cpu_time() {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < 300 {
+            std::hint::black_box(start.elapsed());
+        }
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let apps = system::apps().unwrap();
+        let this = apps.iter().find(|(app, _)| *app == name).unwrap();
+        assert!(this.1.cpu.iter().sum::<f64>() >= 0.1, "{:?}", this.1.cpu);
     }
 
     #[test]
@@ -808,7 +942,7 @@ mod linux_tests {
     fn proc_matches_ps() {
         let apps = system::apps().unwrap();
         let output = std::process::Command::new("ps")
-            .args(["-A", "-o", "pid=,rss=,comm="])
+            .args(["-A", "-o", "pid=,rss=,time=,comm="])
             .output()
             .unwrap();
         let ps = parse_ps(&String::from_utf8_lossy(&output.stdout));

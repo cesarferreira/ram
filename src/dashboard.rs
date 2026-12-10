@@ -321,6 +321,19 @@ impl Dashboard {
         largest
     }
 
+    /// The CPU a row uses, in percent of one core: "other" includes the apps folded into it.
+    fn cpu_of(&self, name: &str, time: f64) -> Option<f64> {
+        let mut cpu = self.source.cpu(name, time);
+        if name == "other" {
+            for app in &self.folded {
+                if let Some(more) = self.source.cpu(&app.name, time) {
+                    cpu = Some(cpu.unwrap_or(0.0) + more);
+                }
+            }
+        }
+        cpu
+    }
+
     fn delta_of(&self, name: &str, time: f64) -> f64 {
         self.value_of(name, time) - self.value_of(name, time - SPARK_SPAN)
     }
@@ -684,10 +697,23 @@ impl Dashboard {
             0
         };
         let spark_x = delta_x - 3 - spark_columns;
-        let share_end = if spark_columns > 0 {
+        let cpu_end = if spark_columns > 0 {
             spark_x - 3
         } else {
             delta_x - 3
+        };
+        // The CPU column shows when the source reads CPU and the bars keep room beside it.
+        let has_cpu = self
+            .order
+            .iter()
+            .any(|app| self.cpu_of(&app.name, time).is_some());
+        let base_name_columns = 15;
+        let cpu_columns = 6;
+        let show_cpu = has_cpu && cpu_end - cpu_columns - 16 - name_x >= base_name_columns + 1 + 6;
+        let share_end = if show_cpu {
+            cpu_end - cpu_columns
+        } else {
+            cpu_end
         };
         let used_end = share_end - 6;
         let bar_end = used_end - 10;
@@ -695,6 +721,9 @@ impl Dashboard {
         Self::put(c, name_x, area.y, "APP", MUTED, BG);
         Self::put_right(c, used_end, area.y, "USED", MUTED, BG);
         Self::put_right(c, share_end, area.y, "SHARE", MUTED, BG);
+        if show_cpu {
+            Self::put_right(c, cpu_end, area.y, "CPU", MUTED, BG);
+        }
         if spark_columns > 0 {
             Self::put(
                 c,
@@ -714,7 +743,6 @@ impl Dashboard {
         let list_rows = count.min(room).max(1);
         let list = Rect::new(area.x, list_y, area.columns, list_rows);
 
-        let base_name_columns = 15;
         let mut scale: f64 = 1.0;
         let mut longest_name = base_name_columns;
         for app in &self.order {
@@ -799,6 +827,25 @@ impl Dashboard {
             Self::put_right(c, used_end, y, &format!("{} GB", gb(value)), used_color, bg);
             let share = round(value / shown.max(0.01) * 100.0);
             Self::put_right(c, share_end, y, &format!("{share}%"), MUTED, bg);
+            match self.cpu_of(&app.name, time).filter(|_| show_cpu) {
+                Some(cpu) => {
+                    // Past a full core it reads like a warning; a busy app reads brighter.
+                    let color = if app.group {
+                        MUTED
+                    } else if cpu >= 100.0 {
+                        YELLOW
+                    } else if cpu >= 25.0 {
+                        FG
+                    } else {
+                        MUTED
+                    };
+                    Self::put_right(c, cpu_end, y, &format!("{}%", round(cpu)), color, bg);
+                }
+                None if show_cpu => {
+                    Self::put_right(c, cpu_end - 1, y, "·", DIM, bg);
+                }
+                None => {}
+            }
             if app.group {
                 continue;
             }
@@ -1560,6 +1607,37 @@ mod tests {
                 cell.fg == color && matches!(cell.symbol(), "─" | "╴")
             })
             .count()
+    }
+
+    #[test]
+    fn each_app_shows_its_cpu_when_the_bars_have_room_for_it() {
+        let mut app = TestApp::new(Box::new(Scenario::new()), 130, 40);
+        let screen = app.run(6500.0);
+        let header = screen.lines().find(|line| line.contains("SHARE")).unwrap();
+        assert!(header.contains("SHARE   CPU"), "{header}");
+        // Chrome works past a full core while it grows; system has no CPU of its own.
+        let chrome = screen
+            .lines()
+            .find(|line| line.contains("■ Google Chrome"))
+            .unwrap();
+        let cpu = chrome
+            .split_whitespace()
+            .filter_map(|word| word.strip_suffix('%')?.parse::<u32>().ok())
+            .nth(1)
+            .expect("Chrome's CPU");
+        assert!(cpu >= 100, "{chrome}");
+        let system = screen
+            .lines()
+            .find(|line| line.contains("■ system"))
+            .unwrap();
+        let apps_panel = system.split('│').nth(1).unwrap_or_default();
+        assert!(apps_panel.trim_end().ends_with('·'), "{system}");
+
+        // Too narrow for the bars to keep room: the CPU column goes first.
+        app.resize(60, 30);
+        let screen = screen_of(&app);
+        assert!(!matches(&screen, " CPU"), "{screen}");
+        assert!(matches(&screen, "■ Google Chrome"), "{screen}");
     }
 
     #[test]

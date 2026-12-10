@@ -107,6 +107,22 @@ pub const APPS: [AppSpec; 12] = [
     app("system", 0x2a3131, 1.56, 0.4, 148, &[], true),
 ];
 
+/// Each app's CPU use when idle, in percent of one core, in the order of APPS. System has none.
+const CPU: [Option<f64>; 12] = [
+    Some(38.0),
+    Some(12.0),
+    Some(21.0),
+    Some(9.0),
+    Some(14.0),
+    Some(4.0),
+    Some(7.0),
+    Some(3.0),
+    Some(2.0),
+    Some(1.5),
+    Some(6.0),
+    None,
+];
+
 pub fn ease_in_out(progress: f64) -> f64 {
     if progress < 0.5 {
         return 4.0 * progress * progress * progress;
@@ -153,6 +169,17 @@ pub fn used_at(time: f64) -> f64 {
 pub fn largest_at(index: usize, time: f64) -> f64 {
     APPS.get(index)
         .map_or(0.0, |app| (app.largest + grown(app, time)).max(0.01))
+}
+
+/// The CPU `APPS[index]` uses at `time`: it works hard while its memory moves.
+pub fn cpu_at(index: usize, time: f64) -> Option<f64> {
+    let base = (*CPU.get(index)?)?;
+    let busy = if spike_at(index, time, 1.0).is_some() {
+        85.0
+    } else {
+        0.0
+    };
+    Some((base + busy + base * 0.25 * noise(index + 5, time * 0.7)).max(0.0))
 }
 
 pub fn load_of(fraction: f64) -> Load {
@@ -226,6 +253,9 @@ impl Source for Scenario {
     }
     fn largest(&self, name: &str, time: f64) -> f64 {
         largest_at(index_of(name), time)
+    }
+    fn cpu(&self, name: &str, time: f64) -> Option<f64> {
+        cpu_at(index_of(name), time)
     }
     fn trend(&self, name: &str, time: f64) -> Option<Trend> {
         // A spike is reported for the 4 s after it ends, like the sparkline beside it.
