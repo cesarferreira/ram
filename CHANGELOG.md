@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-10
+
+### 🚀 Features
+
+- Kill the selected app with x
+- Show when a newer release is out, and add ram update
+- Trust a cached newer release until ram is updated
+
+### 🐛 Bug Fixes
+
+- Scale app bars to the largest app, not to other or system
+
+### 💼 Other
+
+- Add make install-release
 ## [0.3.0] - 2026-12-10
 
 ### 🚀 Features
