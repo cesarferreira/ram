@@ -1052,7 +1052,7 @@ impl Dashboard {
             if confirm.signal == Signal::Kill {
                 x = Self::put(c, x, area.y, " (still running after SIGTERM)", MUTED, BG);
             }
-            x = Self::put(c, x + 4, area.y, "y", FG, BG);
+            x = Self::put_bold(c, x + 4, area.y, "y", WHITE);
             Self::put(
                 c,
                 x + 1,
@@ -1068,7 +1068,7 @@ impl Dashboard {
                 &[("↑↓", "select"), ("r", "replay"), ("q", "quit")]
             };
             for (keys, label) in hints {
-                x = Self::put(c, x, area.y, keys, MUTED, BG);
+                x = Self::put_bold(c, x, area.y, keys, WHITE);
                 x = Self::put(c, x + 1, area.y, label, MUTED, BG) + 4;
             }
             if let Some(notice) = self
