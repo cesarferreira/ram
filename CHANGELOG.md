@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.2] - 2026-12-10
+
+### 🚀 Features
+
+- Show each app's CPU use beside its memory
+
+### 📚 Documentation
+
+- Record the GIF again with the CPU column
+
+### 🎨 Styling
+
+- Show shortcut keys in bold white
 ## [0.4.1] - 2026-12-10
 
 ### 🐛 Bug Fixes
