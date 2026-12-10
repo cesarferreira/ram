@@ -1,0 +1,59 @@
+// Where the dashboard's numbers come from: the scripted scenario or the machine itself. Times are
+// seconds since the dashboard started; memory is in GB.
+
+use ratatui::style::Color;
+
+pub const fn hex(value: u32) -> Color {
+    Color::Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+/// One row of the dashboard: an app, or a group such as "other" and "system".
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppInfo {
+    pub name: String,
+    pub color: Color,
+    pub processes: u32,
+    /// Grouped rows are drawn muted, kept at the bottom, and never raise events.
+    pub group: bool,
+}
+
+/// How an app's memory moved: `amount` GB over `seconds`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trend {
+    pub amount: f64,
+    pub seconds: f64,
+}
+
+pub trait Source {
+    fn live(&self) -> bool;
+    fn machine(&self) -> &str;
+    /// The machine's memory, in GB.
+    fn total(&self) -> f64;
+    /// The rows to show now.
+    fn apps(&self) -> &[AppInfo];
+    /// The GB an app held at `time`.
+    fn value(&self, name: &str, time: f64) -> f64;
+    /// The GB in use at `time`.
+    fn used(&self, time: f64) -> f64;
+    /// The GB its largest process held at `time`.
+    fn largest(&self, name: &str, time: f64) -> f64;
+    /// How it is moving at `time`, or None while it holds steady.
+    fn trend(&self, name: &str, time: f64) -> Option<Trend>;
+    /// Called every frame: a live source samples here.
+    fn tick(&mut self, _time: f64) {}
+}
+
+pub const PALETTE: [Color; 10] = [
+    hex(0x5fb98a),
+    hex(0x4a8f6c),
+    hex(0x55a882),
+    hex(0x3f7f86),
+    hex(0x4a6d9a),
+    hex(0x57658a),
+    hex(0x5f6f78),
+    hex(0x545b66),
+    hex(0x4b5d58),
+    hex(0x3e4652),
+];
+pub const OTHER: Color = hex(0x2f3a3a);
+pub const SYSTEM: Color = hex(0x2a3131);

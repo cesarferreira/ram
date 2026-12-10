@@ -1,0 +1,1253 @@
+// The dashboard: what each frame draws, and the keys it answers. Frame time is in milliseconds
+// since the app started; the model's time is in seconds since the replay started.
+
+use crate::canvas::{Canvas, Direction, Rect, Style, split, truncate, width_of};
+use crate::motion::{Spring, Transition, ease_out};
+use crate::sim::{CRIT, HIGH, Load, load_of};
+use crate::source::{AppInfo, OTHER, Source, hex};
+use chrono::{Local, TimeZone};
+use ratatui::buffer::Buffer;
+use ratatui::style::Color;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+const BG: Color = hex(0x0b0f10);
+const FG: Color = hex(0xd5d9d6);
+const MUTED: Color = hex(0x7b8486);
+const DIM: Color = hex(0x454d4f);
+const RULE: Color = hex(0x1d2426);
+const BORDER: Color = hex(0x262e30);
+const SELECTED: Color = hex(0x1a1a14);
+const FREE: Color = hex(0x141a1c);
+const PLOT: Color = hex(0x0f1517);
+const FILL: Color = hex(0x16221e);
+const GREEN: Color = hex(0x5fc28f);
+const YELLOW: Color = hex(0xd9c86a);
+const RED: Color = hex(0xe0675f);
+const WHITE: Color = hex(0xffffff);
+
+const SPARK: [&str; 3] = [".", "·", "˙"];
+const EIGHTHS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+// How far back the chart and the sparklines reach, in seconds.
+const CHART_SPAN: f64 = 20.0;
+const SPARK_SPAN: f64 = 4.0;
+// The GB an app must grow or shrink by in SPARK_SPAN seconds to turn hot and log an event.
+const HOT: f64 = 0.5;
+// The chart's floor, as a share of the machine's memory.
+const FLOOR: f64 = 0.22;
+
+fn load_color(load: Load) -> Color {
+    match load {
+        Load::Nominal => GREEN,
+        Load::High => YELLOW,
+        Load::Crit => RED,
+    }
+}
+
+/// JavaScript's Math.round: halves go up, also below zero.
+fn round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+fn sign(value: f64) -> i8 {
+    if value > 0.0 {
+        1
+    } else if value < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn channels(color: Color) -> [f64; 3] {
+    match color {
+        Color::Rgb(r, g, b) => [r as f64, g as f64, b as f64],
+        _ => [0.0; 3],
+    }
+}
+
+/// A color between `from` and `to`, in 16 steps, so animating it adds few styles.
+fn mix(from: Color, to: Color, amount: f64) -> Color {
+    let step = round(amount.clamp(0.0, 1.0) * 16.0) / 16.0;
+    if step <= 0.0 {
+        return from;
+    }
+    if step >= 1.0 {
+        return to;
+    }
+    let a = channels(from);
+    let b = channels(to);
+    let channel = |index: usize| round(a[index] + (b[index] - a[index]) * step) as u8;
+    Color::Rgb(channel(0), channel(1), channel(2))
+}
+
+fn gb(value: f64) -> String {
+    format!("{value:.2}")
+}
+
+fn signed(value: f64, digits: usize) -> String {
+    format!(
+        "{}{:.digits$}",
+        if value >= 0.0 { "+" } else { "−" },
+        value.abs()
+    )
+}
+
+fn clock(wall: i64) -> String {
+    match Local.timestamp_millis_opt(wall).single() {
+        Some(date) => date.format("%H:%M:%S").to_string(),
+        None => String::from("--:--:--"),
+    }
+}
+
+/// How the apps panel splits its rows: the list, and the inspector under it.
+fn list_layout(rows: i32) -> (i32, i32) {
+    let footer = if rows >= 10 {
+        5
+    } else if rows >= 7 {
+        2
+    } else {
+        0
+    };
+    (footer, (rows - 2 - footer).max(1))
+}
+
+#[derive(Clone, Debug)]
+enum EventText {
+    /// An app growing or shrinking: its amount climbs while it grows.
+    Move {
+        name: String,
+        amount: Rc<Cell<f64>>,
+    },
+    Load {
+        from: Load,
+        to: Load,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct LogEvent {
+    wall: i64,
+    born: f64,
+    icon: &'static str,
+    color: Color,
+    text: EventText,
+}
+
+impl LogEvent {
+    fn line(&self) -> String {
+        match &self.text {
+            EventText::Move { name, amount } => format!("{name} {} GB", signed(amount.get(), 1)),
+            EventText::Load { from, to } => format!("load {} → {}", from.as_str(), to.as_str()),
+        }
+    }
+}
+
+/// An app moving by more than HOT: the largest amount seen so far, shared with its event.
+struct Move {
+    amount: Rc<Cell<f64>>,
+}
+
+pub enum Action {
+    Quit,
+    Redraw,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    Char(char),
+    Escape,
+}
+
+pub struct Dashboard {
+    source: Box<dyn Source>,
+    values: HashMap<String, Spring>,
+    rows: HashMap<String, Spring>,
+    heat: HashMap<String, Transition>,
+    used: Spring,
+    reveal: Transition,
+    selection_row: Spring,
+    started: f64,
+    // The wall clock when the replay started: events and the footer clock count from it.
+    started_wall: i64,
+    // A wall clock to use instead of the real one, for recordings.
+    pinned_wall: Option<i64>,
+    selected: String,
+    events: Vec<LogEvent>,
+    moves: HashMap<String, Move>,
+    last_load: Load,
+    order: Vec<AppInfo>,
+    // The apps that didn't fit on the screen this frame: they're shown together as "other".
+    folded: Vec<AppInfo>,
+}
+
+impl Dashboard {
+    pub fn new(source: Box<dyn Source>) -> Self {
+        let mut dashboard = Self {
+            source,
+            values: HashMap::new(),
+            rows: HashMap::new(),
+            heat: HashMap::new(),
+            used: Spring::new(0.0, 150.0, 17.0),
+            reveal: Transition::new(0.0, 900.0, ease_out),
+            selection_row: Spring::new(0.0, 300.0, 28.0),
+            started: -1.0,
+            started_wall: Local::now().timestamp_millis(),
+            pinned_wall: None,
+            selected: String::new(),
+            events: Vec::new(),
+            moves: HashMap::new(),
+            last_load: Load::Nominal,
+            order: Vec::new(),
+            folded: Vec::new(),
+        };
+        dashboard.replay();
+        dashboard
+    }
+
+    /// Uses `wall` (milliseconds since the epoch) as the time the replay started.
+    pub fn pin_clock(&mut self, wall: i64) {
+        self.pinned_wall = Some(wall);
+    }
+
+    pub fn replay(&mut self) {
+        self.started = -1.0;
+        self.events.clear();
+        self.moves.clear();
+        self.last_load = load_of(self.source.used(0.0) / self.source.total());
+        for spring in self.values.values_mut() {
+            spring.set(0.0);
+        }
+        for item in self.heat.values_mut() {
+            item.set(0.0);
+        }
+        self.used.set(0.0);
+        self.reveal.set(0.0);
+    }
+
+    fn total_label(&self) -> String {
+        format!("{}", round(self.source.total()))
+    }
+
+    // The model, read at the frame's time
+
+    /// The GB a row holds: "other" includes the apps folded into it.
+    fn value_of(&self, name: &str, time: f64) -> f64 {
+        let mut value = self.source.value(name, time);
+        if name == "other" {
+            for app in &self.folded {
+                value += self.source.value(&app.name, time);
+            }
+        }
+        value
+    }
+
+    fn largest_of(&self, name: &str, time: f64) -> f64 {
+        let mut largest = self.source.largest(name, time);
+        if name == "other" {
+            for app in &self.folded {
+                largest = largest.max(self.source.largest(&app.name, time));
+            }
+        }
+        largest
+    }
+
+    fn delta_of(&self, name: &str, time: f64) -> f64 {
+        self.value_of(name, time) - self.value_of(name, time - SPARK_SPAN)
+    }
+
+    /// Logs an app that moves by more than HOT once per move, and every change of load.
+    fn track(&mut self, time: f64, born: f64) {
+        let wall = self.started_wall + (time * 1000.0) as i64;
+        let apps: Vec<String> = self
+            .source
+            .apps()
+            .iter()
+            .filter(|app| !app.group)
+            .map(|app| app.name.clone())
+            .collect();
+        for name in apps {
+            let delta = self.delta_of(&name, time);
+            let amount = self
+                .source
+                .trend(&name, time)
+                .map_or(delta, |trend| trend.amount);
+            if let Some(existing) = self.moves.get(&name) {
+                let current = existing.amount.get();
+                if amount.abs() > current.abs() && sign(amount) == sign(current) {
+                    existing.amount.set(amount);
+                }
+                if delta.abs() < HOT * 0.4 {
+                    self.moves.remove(&name);
+                }
+            } else if delta.abs() > HOT {
+                let up = delta > 0.0;
+                let shared = Rc::new(Cell::new(amount));
+                self.events.push(LogEvent {
+                    wall,
+                    born,
+                    icon: if up { "▲" } else { "▼" },
+                    color: if up { YELLOW } else { GREEN },
+                    text: EventText::Move {
+                        name: name.clone(),
+                        amount: shared.clone(),
+                    },
+                });
+                self.moves.insert(name, Move { amount: shared });
+            }
+        }
+        let load = load_of(self.source.used(time) / self.source.total());
+        if load != self.last_load {
+            self.events.push(LogEvent {
+                wall,
+                born,
+                icon: "●",
+                color: load_color(load),
+                text: EventText::Load {
+                    from: self.last_load,
+                    to: load,
+                },
+            });
+            self.last_load = load;
+        }
+    }
+
+    /// Apps by memory in at most `room` rows, the grouped rows last. Apps that don't fit are
+    /// folded into "other", so the list fills the screen without scrolling.
+    fn rank(&mut self, time: f64, room: i32) -> Vec<AppInfo> {
+        let apps = self.source.apps();
+        let mut listed: Vec<(f64, AppInfo)> = apps
+            .iter()
+            .filter(|app| !app.group)
+            .map(|app| (self.source.value(&app.name, time), app.clone()))
+            .collect();
+        listed.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let mut listed: Vec<AppInfo> = listed.into_iter().map(|(_, app)| app).collect();
+        let mut groups: Vec<AppInfo> = apps.iter().filter(|app| app.group).cloned().collect();
+        self.folded.clear();
+        let room = room.max(0) as usize;
+        if listed.len() + groups.len() > room {
+            let other = groups.iter().find(|app| app.name == "other").cloned();
+            let keep =
+                (room as i64 - groups.len() as i64 - i64::from(other.is_none())).max(1) as usize;
+            self.folded = listed.split_off(keep.min(listed.len()));
+            let processes: u32 = self.folded.iter().map(|app| app.processes).sum();
+            let merged = AppInfo {
+                name: "other".into(),
+                color: other.as_ref().map_or(OTHER, |app| app.color),
+                processes: other.as_ref().map_or(0, |app| app.processes) + processes,
+                group: true,
+            };
+            groups.retain(|app| app.name != "other");
+            groups.insert(0, merged);
+        }
+        listed.extend(groups);
+        listed
+    }
+
+    // Drawing helpers: every text carries the background it sits on.
+
+    fn put(c: &mut Canvas, x: i32, y: i32, value: &str, fg: Color, bg: Color) -> i32 {
+        c.text(
+            x,
+            y,
+            value,
+            Style {
+                fg,
+                bg,
+                bold: false,
+            },
+            None,
+        )
+    }
+
+    fn put_bold(c: &mut Canvas, x: i32, y: i32, value: &str, fg: Color) -> i32 {
+        c.text(
+            x,
+            y,
+            value,
+            Style {
+                fg,
+                bg: BG,
+                bold: true,
+            },
+            None,
+        )
+    }
+
+    fn put_right(c: &mut Canvas, end: i32, y: i32, value: &str, fg: Color, bg: Color) -> i32 {
+        Self::put(c, end - width_of(value), y, value, fg, bg)
+    }
+
+    fn rule(c: &mut Canvas, x: i32, y: i32, columns: i32) {
+        if columns > 0 {
+            Self::put(c, x, y, &"─".repeat(columns as usize), RULE, BG);
+        }
+    }
+
+    // Sections
+
+    fn draw_header(&self, c: &mut Canvas, area: Rect, time: f64, now: f64) {
+        let mut x = Self::put_bold(c, area.x, area.y, "MEMORY", FG);
+        let title = format!("/  {} · {} GB", self.source.machine(), self.total_label());
+        x = Self::put(c, x + 2, area.y, &title, MUTED, BG);
+        if self.source.live() {
+            Self::put(c, x + 3, area.y, "live", GREEN, BG);
+        }
+        let load = load_of(self.source.used(time) / self.source.total());
+        let color = load_color(load);
+        let label = load.as_str().to_uppercase();
+        let pulse = if load == Load::Nominal {
+            1.0
+        } else {
+            0.55 + 0.45 * (now / 260.0).sin()
+        };
+        let end = area.x + area.columns;
+        Self::put(c, end - width_of(&label), area.y, &label, color, BG);
+        Self::put(
+            c,
+            end - width_of(&label) - 2,
+            area.y,
+            "●",
+            mix(BG, color, pulse),
+            BG,
+        );
+    }
+
+    fn draw_stats(&self, c: &mut Canvas, area: Rect, shown: f64, time: f64) {
+        let cells = split(area, Direction::Columns, &[-1, -1, -1, -1], 3);
+        let total = self.source.total();
+        let load = load_of(shown / total);
+        let top = self.order.iter().find(|app| !app.group);
+        let share = top.map_or(0.0, |top| {
+            round(self.value_of(&top.name, time) / self.source.used(time) * 100.0)
+        });
+        let stats: [(&str, Vec<(String, Color)>); 4] = [
+            (
+                "USED",
+                vec![
+                    (format!("{shown:.1}"), FG),
+                    (format!(" GB of {}", self.total_label()), MUTED),
+                ],
+            ),
+            (
+                "FREE",
+                vec![
+                    (format!("{:.1}", (total - shown).max(0.0)), FG),
+                    (" GB".into(), MUTED),
+                ],
+            ),
+            (
+                "LOAD",
+                vec![
+                    (load.as_str().into(), load_color(load)),
+                    (format!(" {}%", round(shown / total * 100.0)), MUTED),
+                ],
+            ),
+            (
+                "TOP APP",
+                vec![
+                    (top.map_or(String::new(), |top| top.name.clone()), FG),
+                    (format!(" {share}% of used"), MUTED),
+                ],
+            ),
+        ];
+        for (index, (label, parts)) in stats.iter().enumerate() {
+            let Some(&cell) = cells.get(index) else {
+                continue;
+            };
+            if index > 0 {
+                Self::put(c, cell.x - 2, cell.y, "│", RULE, BG);
+                Self::put(c, cell.x - 2, cell.y + 1, "│", RULE, BG);
+            }
+            Self::put(c, cell.x, cell.y, label, MUTED, BG);
+            let mut x = cell.x;
+            for (value, color) in parts {
+                x = c.text(
+                    x,
+                    cell.y + 1,
+                    value,
+                    Style {
+                        fg: *color,
+                        bg: BG,
+                        bold: false,
+                    },
+                    Some(cell),
+                );
+            }
+        }
+    }
+
+    /// The machine's memory as one bar of apps, with sub-cell edges, then the free part.
+    fn draw_stack(&self, c: &mut Canvas, area: Rect) {
+        let parts = split(area, Direction::Rows, &[1, 2, 1], 0);
+        let (label, bar, marks) = (parts[0], parts[1], parts[2]);
+        Self::put(c, label.x, label.y, "IN USE, BY APP", MUTED, BG);
+        let total = format!("{} GB", self.total_label());
+        Self::put_right(c, label.x + label.columns, label.y, &total, MUTED, BG);
+
+        // Each segment's end, in columns.
+        let mut ends = Vec::with_capacity(self.order.len());
+        let mut colors = Vec::with_capacity(self.order.len());
+        let mut at = 0.0;
+        for app in &self.order {
+            let value = self
+                .values
+                .get(&app.name)
+                .map_or(0.0, |spring| spring.value)
+                .max(0.0);
+            at += value / self.source.total() * bar.columns as f64;
+            ends.push(at);
+            let warm = self.heat.get(&app.name).map_or(0.0, |item| item.value);
+            colors.push(mix(app.color, YELLOW, warm));
+        }
+        let color_at = |position: f64| {
+            ends.iter()
+                .position(|&end| position < end)
+                .map_or(FREE, |index| colors[index])
+        };
+        for column in 0..bar.columns {
+            let left = color_at(column as f64);
+            let right = color_at(column as f64 + 0.999);
+            let mut glyph = " ";
+            if left != right {
+                // The first edge inside this cell, in eighths.
+                let edge = ends
+                    .iter()
+                    .find(|&&end| end > column as f64 && end < column as f64 + 1.0)
+                    .map_or(1.0, |&end| end - column as f64);
+                glyph = EIGHTHS
+                    .get(round(edge * 8.0) as usize)
+                    .copied()
+                    .unwrap_or(" ");
+            }
+            for row in 0..bar.rows {
+                if glyph == " " || glyph.is_empty() {
+                    let dotted = left == FREE && row == bar.rows - 1 && column % 2 == 0;
+                    Self::put(
+                        c,
+                        bar.x + column,
+                        bar.y + row,
+                        if dotted { "." } else { " " },
+                        DIM,
+                        left,
+                    );
+                } else {
+                    Self::put(c, bar.x + column, bar.y + row, glyph, left, right);
+                }
+            }
+        }
+
+        let mut mark = |fraction: f64, name: &str, color: Color| {
+            let x = bar.x + round(fraction * bar.columns as f64) as i32 - 1;
+            Self::put(c, x - width_of(name) - 1, marks.y, name, MUTED, BG);
+            Self::put(c, x, marks.y, "▲", color, BG);
+        };
+        mark(HIGH, "high", YELLOW);
+        mark(CRIT, "crit", RED);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparkline(
+        &self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        columns: i32,
+        name: &str,
+        time: f64,
+        color: Color,
+        bg: Color,
+    ) {
+        let step = SPARK_SPAN / columns as f64;
+        let base = (time / step).floor() * step;
+        let samples: Vec<f64> = (0..columns)
+            .map(|column| self.value_of(name, base - (columns - 1 - column) as f64 * step))
+            .collect();
+        let low = samples.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let range = (high - low).max(0.004);
+        let line: String = samples
+            .iter()
+            .map(|value| {
+                let level = ((value - low) / range * SPARK.len() as f64).floor() as usize;
+                SPARK[level.min(SPARK.len() - 1)]
+            })
+            .collect();
+        Self::put(c, x, y, &line, color, bg);
+    }
+
+    fn draw_apps(&mut self, c: &mut Canvas, rect: Rect, time: f64, shown: f64, now: f64) {
+        let border = Style {
+            fg: BORDER,
+            bg: BG,
+            bold: false,
+        };
+        let title = Style {
+            fg: MUTED,
+            bg: BG,
+            bold: false,
+        };
+        let inner = c.boxed(rect, border, "APPS BY MEMORY", title);
+        let area = inner.inset(1, 1);
+        if area.rows < 4 || area.columns < 30 {
+            return;
+        }
+        let end = area.x + area.columns;
+        let name_x = area.x + 3;
+        let delta_x = end - 6;
+        let spark_columns = if area.columns >= 64 {
+            (round(area.columns as f64 * 0.15) as i32).min(14)
+        } else {
+            0
+        };
+        let spark_x = delta_x - 3 - spark_columns;
+        let share_end = if spark_columns > 0 {
+            spark_x - 3
+        } else {
+            delta_x - 3
+        };
+        let used_end = share_end - 6;
+        let bar_end = used_end - 10;
+
+        Self::put(c, name_x, area.y, "APP", MUTED, BG);
+        Self::put_right(c, used_end, area.y, "USED", MUTED, BG);
+        Self::put_right(c, share_end, area.y, "SHARE", MUTED, BG);
+        if spark_columns > 0 {
+            Self::put(
+                c,
+                spark_x,
+                area.y,
+                &format!("LAST {SPARK_SPAN} S"),
+                MUTED,
+                BG,
+            );
+        }
+        Self::put(c, delta_x, area.y, "Δ", MUTED, BG);
+        Self::rule(c, area.x, area.y + 1, area.columns);
+
+        let count = self.order.len() as i32;
+        let (footer, room) = list_layout(area.rows);
+        let list_y = area.y + 2;
+        let list_rows = count.min(room).max(1);
+        let list = Rect::new(area.x, list_y, area.columns, list_rows);
+
+        let base_name_columns = 15;
+        let mut scale: f64 = 1.0;
+        let mut longest_name = base_name_columns;
+        for app in &self.order {
+            scale = scale.max(
+                self.values
+                    .get(&app.name)
+                    .map_or(0.0, |spring| spring.value),
+            );
+            longest_name = longest_name.max(width_of(&app.name));
+        }
+        scale *= 1.08;
+        let name_and_bar_columns = bar_end - name_x;
+        let name_limit = base_name_columns.max(name_and_bar_columns * 2 / 3);
+        let name_columns = longest_name.min(name_limit).min(name_and_bar_columns);
+        let bar_x = name_x + name_columns + 1;
+        let bar_columns = bar_end - bar_x;
+        let selected_y = round(self.selection_row.update(now)) as i32;
+        if selected_y >= 0 && selected_y < list_rows {
+            c.paint(
+                Rect::new(area.x, list_y + selected_y, area.columns, 1),
+                SELECTED,
+            );
+            Self::put(c, area.x, list_y + selected_y, "▎", YELLOW, SELECTED);
+        }
+
+        let order = self.order.clone();
+        for (position, app) in order.iter().enumerate() {
+            let row = self
+                .rows
+                .get_mut(&app.name)
+                .map_or(position as f64, |spring| spring.update(now));
+            let row = round(row) as i32;
+            if row < 0 || row >= list_rows {
+                continue;
+            }
+            let y = list_y + row;
+            let bg = if row == selected_y { SELECTED } else { BG };
+            let value = self
+                .values
+                .get(&app.name)
+                .map_or(0.0, |spring| spring.value)
+                .max(0.0);
+            let delta = self.delta_of(&app.name, time);
+            let warm = self.heat.get(&app.name).map_or(0.0, |item| item.value);
+
+            Self::put(c, area.x + 1, y, "■", app.color, bg);
+            let name_style = Style {
+                fg: if app.group { MUTED } else { FG },
+                bg,
+                bold: app.name == self.selected,
+            };
+            c.text(
+                name_x,
+                y,
+                &truncate(&app.name, name_columns),
+                name_style,
+                Some(list),
+            );
+
+            if bar_columns > 2 {
+                let filled = (value / scale * bar_columns as f64).clamp(0.0, bar_columns as f64);
+                let whole = filled.floor();
+                let half = if filled - whole >= 0.5 { "╴" } else { "" };
+                Self::put(c, bar_x, y, &"─".repeat(bar_columns as usize), RULE, bg);
+                let color = if app.group {
+                    DIM
+                } else {
+                    mix(app.color, YELLOW, warm)
+                };
+                let bar = format!("{}{half}", "─".repeat(whole as usize));
+                Self::put(c, bar_x, y, &bar, color, bg);
+            }
+            let used_color = if warm > 0.5 {
+                mix(FG, YELLOW, warm)
+            } else {
+                FG
+            };
+            Self::put_right(c, used_end, y, &format!("{} GB", gb(value)), used_color, bg);
+            let share = round(value / shown.max(0.01) * 100.0);
+            Self::put_right(c, share_end, y, &format!("{share}%"), MUTED, bg);
+            if app.group {
+                continue;
+            }
+            if spark_columns > 0 {
+                let color = if warm > 0.1 {
+                    mix(DIM, YELLOW, warm)
+                } else {
+                    DIM
+                };
+                self.sparkline(c, spark_x, y, spark_columns, &app.name, time, color, bg);
+            }
+            if delta.abs() >= 0.1 {
+                let arrow = if delta > 0.0 { "▲" } else { "▼" };
+                let color = if delta > 0.0 { YELLOW } else { GREEN };
+                Self::put(
+                    c,
+                    delta_x,
+                    y,
+                    &format!("{arrow} {}", signed(delta, 1)),
+                    color,
+                    bg,
+                );
+            } else {
+                Self::put(c, delta_x + 1, y, "·", DIM, bg);
+            }
+        }
+
+        let Some(app) = order.iter().find(|app| app.name == self.selected) else {
+            return;
+        };
+        if footer == 0 {
+            return;
+        }
+        let fy = list_y + list_rows;
+        Self::rule(c, area.x, fy, area.columns);
+        let value = self.value_of(&app.name, time);
+        let share = round(value / self.source.used(time) * 100.0);
+        let x = Self::put(c, area.x, fy + 1, "INSPECT", MUTED, BG);
+        let name_end = Self::put(c, x + 3, fy + 1, &app.name, FG, BG);
+        let summary = if app.processes > 0 {
+            let noun = if app.processes == 1 {
+                "process"
+            } else {
+                "processes"
+            };
+            format!(
+                "{} {noun} · {} GB · {share}% of used",
+                app.processes,
+                gb(value)
+            )
+        } else {
+            format!(
+                "{} GB · {share}% of used · not held by any one process",
+                gb(value)
+            )
+        };
+        c.text(
+            name_end + 3,
+            fy + 1,
+            &summary,
+            Style {
+                fg: MUTED,
+                bg: BG,
+                bold: false,
+            },
+            Some(area),
+        );
+        if footer < 5 {
+            return;
+        }
+        if app.processes > 0 {
+            let largest = self.largest_of(&app.name, time);
+            let concentrated = largest / value > 0.45 && app.processes > 1;
+            Self::put(c, area.x, fy + 3, "LARGEST", MUTED, BG);
+            let text = if app.processes > 1 {
+                format!("one process holds {} GB", gb(largest))
+            } else {
+                format!("a single process · {} GB", gb(largest))
+            };
+            Self::put(
+                c,
+                area.x + 10,
+                fy + 3,
+                &text,
+                if concentrated { YELLOW } else { FG },
+                BG,
+            );
+        }
+        Self::put(c, area.x, fy + 4, "TREND", MUTED, BG);
+        match self.source.trend(&app.name, time) {
+            Some(trend) if trend.amount.abs() >= 0.05 => {
+                let up = trend.amount > 0.0;
+                let text = format!(
+                    "{} · {} GB in {:.1} s",
+                    if up { "growing" } else { "shrinking" },
+                    signed(trend.amount, 1),
+                    trend.seconds
+                );
+                Self::put(
+                    c,
+                    area.x + 10,
+                    fy + 4,
+                    &text,
+                    if up { YELLOW } else { GREEN },
+                    BG,
+                );
+            }
+            _ => {
+                let delta = signed(self.delta_of(&app.name, time), 2);
+                let text = format!("steady · {delta} GB in {SPARK_SPAN} s");
+                Self::put(c, area.x + 10, fy + 4, &text, MUTED, BG);
+            }
+        }
+    }
+
+    fn draw_chart(&mut self, c: &mut Canvas, plot: Rect, time: f64, now: f64) {
+        c.paint(plot, PLOT);
+        let total = self.source.total();
+        let low = total * FLOOR;
+        let units = plot.rows * 2;
+        let level_of = |value: f64| (value - low) / (total - low) * units as f64;
+        let step = CHART_SPAN / plot.columns as f64;
+        let base = (time / step).floor() * step;
+        let shown = round(self.reveal.update(now) * plot.columns as f64) as i32;
+        let threshold = (level_of(HIGH * total) / 2.0).floor() as i32;
+
+        #[derive(PartialEq)]
+        enum State {
+            Fill,
+            Line,
+            Empty,
+        }
+        for column in 0..plot.columns {
+            let x = plot.x + column;
+            let age = plot.columns - 1 - column;
+            let value = self.source.used(base - age as f64 * step);
+            let color = if value >= HIGH * total { YELLOW } else { GREEN };
+            let top = if age < shown {
+                (level_of(value).floor() as i32).clamp(1, units)
+            } else {
+                0
+            };
+            let state = |unit: i32| {
+                if unit < top - 1 {
+                    State::Fill
+                } else if unit == top - 1 {
+                    State::Line
+                } else {
+                    State::Empty
+                }
+            };
+            for up in 0..plot.rows {
+                let y = plot.y + plot.rows - 1 - up;
+                let below = state(2 * up);
+                let above = state(2 * up + 1);
+                if above == State::Fill {
+                    Self::put(c, x, y, " ", FG, FILL);
+                } else if above == State::Line {
+                    Self::put(c, x, y, "▀", color, FILL);
+                } else if below == State::Line {
+                    Self::put(c, x, y, "▄", color, PLOT);
+                } else if below == State::Fill {
+                    Self::put(c, x, y, "▄", FILL, PLOT);
+                } else if up == threshold {
+                    Self::put(c, x, y, if column % 2 == 0 { "╌" } else { " " }, DIM, PLOT);
+                }
+            }
+        }
+    }
+
+    fn draw_total(&mut self, c: &mut Canvas, rect: Rect, time: f64, now: f64) {
+        let border = Style {
+            fg: BORDER,
+            bg: BG,
+            bold: false,
+        };
+        let title = Style {
+            fg: MUTED,
+            bg: BG,
+            bold: false,
+        };
+        let inner = c.boxed(
+            rect,
+            border,
+            &format!("TOTAL MEMORY · LAST {CHART_SPAN} S"),
+            title,
+        );
+        let area = inner.inset(1, 1);
+        if area.rows < 6 || area.columns < 16 {
+            return;
+        }
+        let event_rows = ((area.rows as f64 * 0.3).floor() as i32).max(3);
+        let parts = split(area, Direction::Rows, &[-1, 1, 1, 1, event_rows], 0);
+        let (chart_area, axis, divider, log) = (parts[0], parts[1], parts[3], parts[4]);
+        let plot = Rect::new(
+            chart_area.x + 4,
+            chart_area.y,
+            chart_area.columns - 4,
+            chart_area.rows,
+        );
+        self.draw_chart(c, plot, time, now);
+        for fraction in [1.0, 2.0 / 3.0, 1.0 / 3.0] {
+            let offset = ((1.0 - fraction) / (1.0 - FLOOR) * plot.rows as f64).floor() as i32;
+            let y = plot.y + offset.min(plot.rows - 1);
+            let label = format!("{}", round(self.source.total() * fraction));
+            Self::put_right(c, chart_area.x + 2, y, &label, MUTED, BG);
+        }
+        Self::put(c, plot.x, axis.y, &format!("-{CHART_SPAN} s"), MUTED, BG);
+        Self::put_right(c, plot.x + plot.columns, axis.y, "now", MUTED, BG);
+        Self::rule(c, area.x, divider.y, area.columns);
+
+        Self::put(c, log.x, log.y, "EVENTS", MUTED, BG);
+        let room = (log.rows - 1).max(0) as usize;
+        let recent = &self.events[self.events.len().saturating_sub(room)..];
+        if recent.is_empty() {
+            Self::put(c, log.x, log.y + 1, "all quiet", DIM, BG);
+        }
+        for (row, event) in recent.iter().enumerate() {
+            let y = log.y + 1 + row as i32;
+            let age = (now - event.born) / 1000.0;
+            let fresh = (1.0 - age / 1.2).max(0.0);
+            let x = Self::put(c, log.x, y, &clock(event.wall), MUTED, BG);
+            Self::put(c, x + 1, y, event.icon, event.color, BG);
+            let line = event.line();
+            let typed: String = line
+                .chars()
+                .take(((age * 70.0).floor() as usize).max(1))
+                .collect();
+            let style = Style {
+                fg: mix(FG, WHITE, fresh),
+                bg: BG,
+                bold: fresh > 0.3,
+            };
+            c.text(x + 3, y, &typed, style, Some(log));
+        }
+    }
+
+    fn draw_footer(&self, c: &mut Canvas, area: Rect, time: f64) {
+        let hints: &[(&str, &str)] = if self.source.live() {
+            &[("↑↓", "select"), ("q", "quit")]
+        } else {
+            &[("↑↓", "select"), ("r", "replay"), ("q", "quit")]
+        };
+        let mut x = area.x;
+        for (keys, label) in hints {
+            x = Self::put(c, x, area.y, keys, MUTED, BG);
+            x = Self::put(c, x + 1, area.y, label, MUTED, BG) + 4;
+        }
+        let wall = clock(self.started_wall + (time * 1000.0) as i64);
+        Self::put_right(c, area.x + area.columns, area.y, &wall, MUTED, BG);
+    }
+
+    /// Draws the frame at `now`, in milliseconds since the app started.
+    pub fn view(&mut self, buffer: &mut Buffer, now: f64) {
+        if self.started < 0.0 {
+            self.started = now;
+            self.started_wall = self
+                .pinned_wall
+                .unwrap_or_else(|| Local::now().timestamp_millis());
+            self.reveal.to(1.0);
+        }
+        let time = (now - self.started) / 1000.0;
+        self.source.tick(time);
+        self.track(time, now);
+
+        let mut c = Canvas::new(buffer);
+        c.paint(c.rect, BG);
+        let page = c.rect.inset(1, 3);
+        // Below 34 rows the gaps between sections go first.
+        let gap = if page.rows >= 34 { 1 } else { 0 };
+        let parts = split(
+            page,
+            Direction::Rows,
+            &[1, 1, gap, 2, gap, 4, gap, -1, gap, 1],
+            0,
+        );
+        let (header, line, stats, stack, panels, footer) =
+            (parts[0], parts[1], parts[3], parts[5], parts[7], parts[9]);
+        // The apps panel's border and padding take two rows above the list and two below.
+        self.order = self.rank(time, list_layout(panels.rows - 4).1);
+        if !self.order.iter().any(|app| app.name == self.selected) {
+            self.selected = self
+                .order
+                .first()
+                .map_or(String::new(), |app| app.name.clone());
+        }
+        let order = self.order.clone();
+        for (position, app) in order.iter().enumerate() {
+            let position_f = position as f64;
+            // A row that's new starts where it belongs; one that changes rank slides there.
+            self.rows
+                .entry(app.name.clone())
+                .or_insert_with(|| Spring::new(position_f, 260.0, 26.0))
+                .to(position_f);
+            if app.name == self.selected {
+                if time == 0.0 {
+                    self.selection_row.set(position_f);
+                } else {
+                    self.selection_row.to(position_f);
+                }
+            }
+            // The bars come in one after another when the replay starts.
+            let target = if time * 1000.0 > position_f * 55.0 {
+                self.value_of(&app.name, time)
+            } else {
+                0.0
+            };
+            let value = self
+                .values
+                .entry(app.name.clone())
+                .or_insert_with(|| Spring::new(0.0, 150.0, 17.0));
+            value.to(target);
+            value.update(now);
+            let hot = !app.group && self.delta_of(&app.name, time) > HOT;
+            let warm = self
+                .heat
+                .entry(app.name.clone())
+                .or_insert_with(|| Transition::new(0.0, 500.0, ease_out));
+            warm.to(if hot { 1.0 } else { 0.0 });
+            warm.update(now);
+        }
+        self.used.to(self.source.used(time));
+        let shown = self.used.update(now).max(0.0);
+
+        self.draw_header(&mut c, header, time, now);
+        Self::rule(&mut c, line.x, line.y, line.columns);
+        self.draw_stats(&mut c, stats, shown, time);
+        self.draw_stack(&mut c, stack);
+        if panels.columns >= 110 {
+            let halves = split(panels, Direction::Columns, &[-16, -9], 3);
+            self.draw_apps(&mut c, halves[0], time, shown, now);
+            self.draw_total(&mut c, halves[1], time, now);
+        } else {
+            self.draw_apps(&mut c, panels, time, shown, now);
+        }
+        self.draw_footer(&mut c, footer, time);
+    }
+
+    pub fn key(&mut self, key: Key) -> Action {
+        match key {
+            Key::Char('q') | Key::Escape => return Action::Quit,
+            Key::Char('r') if !self.source.live() => {
+                self.replay();
+                return Action::Redraw;
+            }
+            _ => {}
+        }
+        let step: i64 = match key {
+            Key::Up | Key::Char('k') => -1,
+            Key::Down | Key::Char('j') => 1,
+            _ => 0,
+        };
+        if step == 0 || self.order.is_empty() {
+            return Action::None;
+        }
+        let count = self.order.len() as i64;
+        let at = self
+            .order
+            .iter()
+            .position(|app| app.name == self.selected)
+            .map_or(-1, |at| at as i64);
+        self.selected = self.order[(at + step + count).rem_euclid(count) as usize]
+            .name
+            .clone();
+        Action::Redraw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::screen;
+    use crate::sim::Scenario;
+    use crate::source::Trend;
+    use ratatui::layout::Rect as Area;
+
+    /// A headless dashboard that steps 33 ms a frame, like the app at 30 fps.
+    struct TestApp {
+        dashboard: Dashboard,
+        buffer: Buffer,
+        now: f64,
+    }
+
+    impl TestApp {
+        fn new(source: Box<dyn Source>, columns: u16, rows: u16) -> Self {
+            let mut app = Self {
+                dashboard: Dashboard::new(source),
+                buffer: Buffer::empty(Area::new(0, 0, columns, rows)),
+                now: 0.0,
+            };
+            app.draw();
+            app
+        }
+
+        fn draw(&mut self) {
+            self.buffer.reset();
+            self.dashboard.view(&mut self.buffer, self.now);
+        }
+
+        fn run(&mut self, ms: f64) -> String {
+            let mut at = 0.0;
+            while at < ms {
+                self.now += 33.0;
+                self.draw();
+                at += 33.0;
+            }
+            screen(&self.buffer)
+        }
+
+        fn press(&mut self, key: Key) {
+            self.dashboard.key(key);
+            self.draw();
+        }
+
+        fn resize(&mut self, columns: u16, rows: u16) {
+            self.buffer = Buffer::empty(Area::new(0, 0, columns, rows));
+            self.draw();
+        }
+    }
+
+    fn matches(screen: &str, needle: &str) -> bool {
+        screen.lines().any(|line| line.contains(needle))
+    }
+
+    #[test]
+    fn the_dashboard_shows_the_spike_its_events_and_the_selected_app() {
+        let mut app = TestApp::new(Box::new(Scenario::new()), 130, 40);
+        let screen = app.run(7300.0);
+        for needle in [
+            "● HIGH",
+            "16.4 GB of 18",
+            "high 91%",
+            "▲ +2.3",
+            "▲ Google Chrome +2.3 GB",
+            "● load nominal → high",
+            "INSPECT   Google Chrome   24 processes",
+            "growing · +2.3 GB in 1.4 s",
+        ] {
+            assert!(matches(&screen, needle), "missing {needle:?} in\n{screen}");
+        }
+
+        app.press(Key::Down);
+        let screen = app.run(500.0);
+        assert!(
+            matches(&screen, "INSPECT   Docker Desktop   9 processes"),
+            "{screen}"
+        );
+
+        app.press(Key::Char('r'));
+        let replayed = app.run(1000.0);
+        assert!(matches(&replayed, "all quiet"), "{replayed}");
+        assert!(matches(&replayed, "● NOMINAL"), "{replayed}");
+    }
+
+    #[test]
+    fn a_small_terminal_drops_the_chart_and_folds_the_apps_that_dont_fit_into_other() {
+        let mut app = TestApp::new(Box::new(Scenario::new()), 80, 24);
+        let screen = app.run(2000.0);
+        assert!(matches(&screen, "APPS BY MEMORY"), "{screen}");
+        assert!(!matches(&screen, "TOTAL MEMORY"), "{screen}");
+        assert!(matches(&screen, "Cursor"), "{screen}");
+        assert!(!matches(&screen, "Spotify"), "{screen}");
+        // Everything below Cursor, plus the scenario's own "other", is folded into one row.
+        let other = screen
+            .lines()
+            .find(|line| line.contains("■ other"))
+            .expect("an other row");
+        assert!(other.contains(" 5.3"), "{other}");
+        assert!(matches(&screen, "INSPECT   "), "{screen}");
+    }
+
+    struct OneApp(Vec<AppInfo>);
+
+    impl Source for OneApp {
+        fn live(&self) -> bool {
+            false
+        }
+        fn machine(&self) -> &str {
+            "test"
+        }
+        fn total(&self) -> f64 {
+            64.0
+        }
+        fn apps(&self) -> &[AppInfo] {
+            &self.0
+        }
+        fn value(&self, _: &str, _: f64) -> f64 {
+            15.85
+        }
+        fn used(&self, _: f64) -> f64 {
+            31.7
+        }
+        fn largest(&self, _: &str, _: f64) -> f64 {
+            15.85
+        }
+        fn trend(&self, _: &str, _: f64) -> Option<Trend> {
+            None
+        }
+    }
+
+    #[test]
+    fn app_names_borrow_space_from_the_bars_and_fit_beside_the_memory_figures_on_resize() {
+        let name = "com.apple.WebKit.WebContent";
+        let source = OneApp(vec![AppInfo {
+            name: name.into(),
+            color: hex(0x5fb98a),
+            processes: 1,
+            group: false,
+        }]);
+        let mut app = TestApp::new(Box::new(source), 105, 24);
+        let screen = app.run(1000.0);
+        let row = screen
+            .lines()
+            .find(|line| line.contains("■ com.apple"))
+            .expect("the app's row");
+        assert!(row.contains(&format!("■ {name} ─")), "{row}");
+        assert!(row.contains("15.85 GB") && row.contains("50%"), "{row}");
+
+        app.resize(50, 24);
+        let screen = screen_of(&app);
+        let row = screen
+            .lines()
+            .find(|line| line.contains("■ com.apple"))
+            .expect("the app's row");
+        assert!(
+            row.contains('…') && row.contains("15.85 GB") && row.contains("50%"),
+            "{row}"
+        );
+    }
+
+    fn screen_of(app: &TestApp) -> String {
+        screen(&app.buffer)
+    }
+}

@@ -2,8 +2,8 @@
   <h1>ram</h1>
   <p><strong>See which app is eating your memory, as it happens.</strong></p>
   <p>
-    <a href="https://github.com/cesarferreira/ram/actions/workflows/test.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/cesarferreira/ram/test.yml?branch=main&amp;logo=github&amp;label=tests"></a>
-    <a href="https://github.com/vercel-labs/tui"><img alt="Built with tui" src="https://img.shields.io/badge/built%20with-tui-black"></a>
+    <a href="https://github.com/cesarferreira/ram/actions/workflows/rust-tests.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/cesarferreira/ram/rust-tests.yml?branch=main&amp;logo=github&amp;label=tests"></a>
+    <a href="https://ratatui.rs"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-black"></a>
     <a href="#install"><img alt="Platforms: macOS and Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey"></a>
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
   </p>
@@ -26,7 +26,7 @@ Download the binary for your platform from the [latest release](https://github.c
 curl -fsSL https://github.com/cesarferreira/ram/releases/latest/download/ram-darwin-arm64.tar.gz | tar -xz -C ~/.local/bin
 ```
 
-Or build it from source. You need Node.js 24 or later, clang and a linker:
+Or build it from source with a Rust toolchain:
 
 ```bash
 git clone https://github.com/cesarferreira/ram.git
@@ -34,9 +34,7 @@ cd ram
 make install
 ```
 
-`make install` builds a native binary with [scriptc](https://www.npmjs.com/package/scriptc) and copies it to `~/.local/bin/ram`. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. To run it without building, use `make dev`.
-
-`package.json` allows the locked version of `scriptc` to run its native setup script during installation. When updating `scriptc`, review its setup script and update the approval with `npm install-scripts approve scriptc`.
+`make install` builds a release binary and copies it to `~/.local/bin/ram`. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. `cargo install --path .` works too.
 
 ## Quickstart
 
@@ -71,12 +69,12 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 | Inspect another app | `↑` / `↓` |
 | Replay the demo from the start | `r` (in `--demo`) |
 | Quit | `q` or `Esc` |
-| Run from source without building | `make dev` / `make demo` |
-| Build the native binary into `build/ram` | `make build` |
+| Run from source | `make dev` / `make demo` |
+| Build the release binary | `make build-release` |
 | Install or remove the binary | `make install` / `make uninstall` |
 | Run the tests | `make test` |
 | Record `assets/ram.gif` again | `make gif` |
-| Tag and publish a release with binaries | `make patch` / `make minor` / `make major`, or `make release VERSION=x.y.z` |
+| Tag and publish a release with binaries | `make patch` / `make minor` / `make major` (needs `cargo-release` and `git-cliff`) |
 
 Run `make` to list every target.
 
@@ -91,12 +89,12 @@ Run `make` to list every target.
 
 ## Beyond the basics
 
-- **Built to move.** Bars and totals spring into place, rows slide when an app overtakes another, the 20-second chart scrolls and turns amber above the high mark, and new events type themselves in. It's drawn with [tui](https://github.com/vercel-labs/tui) at 30 frames a second.
-- **One small binary.** `make build` compiles the same TypeScript to a native executable of about 2 MB that starts fast and runs without Node.js.
-- **Make your own scenario.** The demo lives in `sim.ts`, where every value is a function of time. Add apps or spikes there. `live.ts` reads the machine, and both implement the `Source` interface in `source.ts`.
+- **Built to move.** Bars and totals spring into place, rows slide when an app overtakes another, the 20-second chart scrolls and turns amber above the high mark, and new events type themselves in. It's drawn with [ratatui](https://ratatui.rs) at 30 frames a second.
+- **One small binary.** A single Rust executable of about 1 MB with no runtime to install.
+- **Make your own scenario.** The demo lives in `src/sim.rs`, where every value is a function of time. Add apps or spikes there. `src/live.rs` reads the machine, and both implement the `Source` trait in `src/source.rs`.
 
 ## More resources
 
-[tui](https://github.com/vercel-labs/tui) · [scriptc](https://www.npmjs.com/package/scriptc)
+[ratatui](https://ratatui.rs) · [Changelog](CHANGELOG.md)
 
 [MIT License](LICENSE)

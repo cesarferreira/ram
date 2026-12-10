@@ -1,0 +1,27 @@
+[package]
+name = "ram"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+description = "See which app is eating your memory, as it happens"
+license = "MIT"
+authors = ["Cesar Ferreira"]
+repository = "https://github.com/cesarferreira/ram"
+
+[[bin]]
+name = "ram"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+gethostname = "1.1.0"
+ratatui = "0.30.2"
+unicode-width = "0.2.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
