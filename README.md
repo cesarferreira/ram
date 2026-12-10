@@ -16,7 +16,7 @@
   </p>
 </div>
 
-Your machine slows down and you want to know why. `ram` shows how much memory is in use, which apps hold it, and which of them is growing right now. It updates every second in your terminal. Every process inside an app counts toward that app, so Chrome's two dozen helpers show up as one Chrome. When an app jumps by half a gigabyte, its row turns amber and the jump is logged with a timestamp.
+Your machine slows down and you want to know why. `ram` shows how much memory is in use, which apps hold it, and which of them is growing right now. It updates every second in your terminal. On macOS, processes in the same app bundle share one row, including Chrome's helpers. On Linux, Firefox and its helpers share one Firefox row. When an app jumps by half a gigabyte, its row turns amber and the jump is logged with a timestamp.
 
 ## Install
 
