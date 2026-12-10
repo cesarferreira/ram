@@ -5,10 +5,11 @@
 // what each app holds from `ps`: ps runs setuid root there, so it can see the memory of root-owned
 // processes such as WindowServer, which an unprivileged process can't read directly.
 
-use crate::source::{AppInfo, OTHER, PALETTE, SYSTEM, Source, Trend};
+use crate::source::{AppInfo, OTHER, PALETTE, SYSTEM, Signal, Source, Trend};
 use anyhow::{Context, Result};
 use ratatui::style::Color;
 use std::collections::HashMap;
+use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -19,11 +20,13 @@ const KEEP: f64 = 30.0;
 const COMM: usize = 15;
 
 /// What one app's processes hold together, in bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Holding {
     pub bytes: f64,
     pub processes: u32,
     pub largest: f64,
+    /// Its processes' IDs, so the dashboard can signal them.
+    pub pids: Vec<u32>,
 }
 
 /// Apps by name, in the order their first process was seen.
@@ -37,8 +40,8 @@ struct Tally {
 }
 
 impl Tally {
-    /// Counts one process toward `name`; processes holding nothing are left out.
-    fn add(&mut self, name: String, bytes: f64) {
+    /// Counts process `pid` toward `name`; processes holding nothing are left out.
+    fn add(&mut self, name: String, pid: u32, bytes: f64) {
         if bytes <= 0.0 {
             return;
         }
@@ -51,6 +54,7 @@ impl Tally {
         app.bytes += bytes;
         app.processes += 1;
         app.largest = app.largest.max(bytes);
+        app.pids.push(pid);
     }
 }
 
@@ -77,26 +81,32 @@ pub fn app_of(command: &str) -> String {
     }
 }
 
-/// `ps -A -o rss=,comm=` output, grouped by app. RSS is in KB; processes holding none are left out.
+/// `ps -A -o pid=,rss=,comm=` output, grouped by app. RSS is in KB; processes holding none are
+/// left out.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_ps(output: &str) -> Holdings {
     let mut tally = Tally::default();
     for line in output.lines() {
-        let line = line.trim();
-        let Some(split) = line.find(char::is_whitespace) else {
+        let Some((pid, rest)) = number_then_rest(line) else {
             continue;
         };
-        let (rss, command) = line.split_at(split);
-        let command = command.trim();
-        if command.is_empty() || !rss.bytes().all(|byte| byte.is_ascii_digit()) {
+        let Some((kb, command)) = number_then_rest(rest) else {
+            continue;
+        };
+        if command.is_empty() {
             continue;
         }
-        let Ok(kb) = rss.parse::<f64>() else {
-            continue;
-        };
-        tally.add(app_of(command), kb * 1024.0);
+        tally.add(app_of(command), pid as u32, kb as f64 * 1024.0);
     }
     tally.apps
+}
+
+/// A whole number at the start of `line`, and the trimmed text after it.
+fn number_then_rest(line: &str) -> Option<(u64, &str)> {
+    let line = line.trim_start();
+    let end = line.find(char::is_whitespace)?;
+    let number = line[..end].parse().ok()?;
+    Some((number, line[end..].trim()))
 }
 
 /// The name a Linux process goes by: its `comm`, unless the kernel cut that at 15 bytes, then the
@@ -209,6 +219,9 @@ mod system {
                 continue;
             }
             // A process can exit between listing /proc and reading it: it is skipped.
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
             let dir = entry.path();
             let Ok(statm) = fs::read_to_string(dir.join("statm")) else {
                 continue;
@@ -239,7 +252,7 @@ mod system {
                 });
                 linux_name(comm, exe.as_deref(), argv0.as_deref())
             };
-            tally.add(name, pages * page);
+            tally.add(name, pid, pages * page);
         }
         Ok(tally.apps)
     }
@@ -276,7 +289,7 @@ mod system {
     /// What each app holds, from `ps`.
     pub fn apps() -> Result<Holdings> {
         let output = Command::new("ps")
-            .args(["-A", "-o", "rss=,comm="])
+            .args(["-A", "-o", "pid=,rss=,comm="])
             .output()
             .context("couldn't run ps")?;
         if !output.status.success() {
@@ -356,6 +369,22 @@ mod system {
     }
 }
 
+/// Sends `signal` to process `pid`.
+pub fn send_signal(pid: u32, signal: Signal) -> io::Result<()> {
+    let number = match signal {
+        Signal::Term => libc::SIGTERM,
+        Signal::Kill => libc::SIGKILL,
+    };
+    let pid =
+        libc::pid_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: kill only reads its arguments; a pid that no longer exists returns ESRCH.
+    if unsafe { libc::kill(pid, number) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 type Reading = Option<(f64, f64, Holdings)>;
 
 pub struct Live {
@@ -366,6 +395,8 @@ pub struct Live {
     rows: Vec<AppInfo>,
     busy: bool,
     last: f64,
+    // Each app's process IDs in the latest sample.
+    pids: HashMap<String, Vec<u32>>,
     sender: Sender<Reading>,
     receiver: Receiver<Reading>,
 }
@@ -389,6 +420,7 @@ impl Live {
             rows: Vec::new(),
             busy: false,
             last: 0.0,
+            pids: HashMap::new(),
             sender,
             receiver,
         };
@@ -427,6 +459,10 @@ impl Live {
             group: true,
         });
         self.rows = rows;
+        self.pids = apps
+            .iter()
+            .map(|(name, held)| (name.clone(), held.pids.clone()))
+            .collect();
     }
 
     /// A value at `time`, between the samples around it; the first or last outside them.
@@ -483,6 +519,9 @@ impl Source for Live {
             seconds: 4.0,
         })
     }
+    fn pids(&self, name: &str) -> &[u32] {
+        self.pids.get(name).map_or(&[], Vec::as_slice)
+    }
     fn tick(&mut self, time: f64) {
         while let Ok(reading) = self.receiver.try_recv() {
             self.busy = false;
@@ -512,7 +551,7 @@ mod tests {
     fn holding(apps: &Holdings, name: &str) -> Option<Holding> {
         apps.iter()
             .find(|(app, _)| app == name)
-            .map(|(_, holding)| *holding)
+            .map(|(_, holding)| holding.clone())
     }
 
     #[test]
@@ -533,11 +572,12 @@ mod tests {
     fn ps_output_is_grouped_by_app_skipping_processes_that_hold_nothing() {
         let apps = parse_ps(
             [
-                "  1048576 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                "  2097152 /Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
-                "   524288 /usr/local/bin/node",
-                "        0 kthreadd",
+                "  501  1048576 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "  502  2097152 /Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
+                "  610   524288 /usr/local/bin/node",
+                "    2        0 kthreadd",
                 "garbage",
+                "  611 garbage",
             ]
             .join("\n")
             .as_str(),
@@ -547,7 +587,8 @@ mod tests {
             Some(Holding {
                 bytes: 3.0 * GB,
                 processes: 2,
-                largest: 2.0 * GB
+                largest: 2.0 * GB,
+                pids: vec![501, 502],
             })
         );
         assert_eq!(holding(&apps, "node").map(|app| app.bytes), Some(0.5 * GB));
@@ -624,6 +665,7 @@ mod tests {
                         bytes,
                         processes: 1,
                         largest: bytes,
+                        pids: vec![index],
                     },
                 )
             })
@@ -643,6 +685,29 @@ mod linux_tests {
     use super::*;
 
     #[test]
+    fn a_running_process_is_listed_with_its_pid_and_sigterm_ends_it() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let apps = system::apps().unwrap();
+        let sleep = apps
+            .iter()
+            .find(|(name, _)| name == "sleep")
+            .map(|(_, held)| &held.pids);
+        assert!(
+            sleep.is_some_and(|pids| pids.contains(&child.id())),
+            "{sleep:?}"
+        );
+        send_signal(child.id(), Signal::Term).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        // Gone now: signalling it again reports ESRCH, which the dashboard ignores.
+        let gone = send_signal(child.id(), Signal::Kill).unwrap_err();
+        assert_eq!(gone.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[test]
     fn proc_sees_this_process_under_its_full_name() {
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
@@ -659,7 +724,7 @@ mod linux_tests {
     fn proc_matches_ps() {
         let apps = system::apps().unwrap();
         let output = std::process::Command::new("ps")
-            .args(["-A", "-o", "rss=,comm="])
+            .args(["-A", "-o", "pid=,rss=,comm="])
             .output()
             .unwrap();
         let ps = parse_ps(&String::from_utf8_lossy(&output.stdout));

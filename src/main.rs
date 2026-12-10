@@ -22,7 +22,7 @@ const FPS: u64 = 30;
     about = "See which app is eating your memory, as it happens",
     long_about = "See which app is eating your memory, as it happens.\n\n\
                   Shows this machine's memory, sampled every second.",
-    after_help = "Keys: ↑/↓ or k/j select an app, r replays the demo, q or Esc quits."
+    after_help = "Keys: ↑/↓ or k/j select an app, x kills it (asks first; SIGTERM, then SIGKILL),\n      r replays the demo, q or Esc quits."
 )]
 struct Cli {
     /// Replay a scripted scenario on an 18 GB machine instead
