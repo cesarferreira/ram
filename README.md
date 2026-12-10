@@ -44,6 +44,12 @@ make install
 
 `make install` builds a release binary and copies it to `~/.local/bin/ram`. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. `cargo install --path .` works too.
 
+### Updating
+
+When a newer release is out, the header says so: `new version 0.4.0 · run ram update`. `ram update` upgrades ram the way it was installed: with `cargo install ram-cli` if it came from crates.io, by replacing the binary with the new release if it came from a release download or `make install`, and by printing the steps if it was built from a checkout with `cargo install --path`.
+
+The check asks GitHub at most once a day, in the background, with `curl`, and caches the answer in `~/.cache/ram`. Set `RAM_NO_UPDATE_CHECK=1` to turn it off.
+
 ## Quickstart
 
 Run `ram` to see your own machine:
@@ -74,6 +80,7 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 |---|---|
 | See this machine's memory | `ram` |
 | Replay the demo scenario | `ram --demo` |
+| Update to the latest release | `ram update` |
 | Inspect another app | `↑` / `↓` |
 | Kill the selected app | `x`, then `y` to confirm. It sends SIGTERM; pressing `x` again while the app is still listed sends SIGKILL |
 | Replay the demo from the start | `r` (in `--demo`) |

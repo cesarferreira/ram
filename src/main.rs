@@ -5,9 +5,10 @@ mod motion;
 mod record;
 mod sim;
 mod source;
+mod update;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use dashboard::{Action, Dashboard, Key};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::path::PathBuf;
@@ -25,6 +26,9 @@ const FPS: u64 = 30;
     after_help = "Keys: ↑/↓ or k/j select an app, x kills it (asks first; SIGTERM, then SIGKILL),\n      r replays the demo, q or Esc quits."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Replay a scripted scenario on an 18 GB machine instead
     #[arg(long)]
     demo: bool,
@@ -34,8 +38,17 @@ struct Cli {
     record: Option<PathBuf>,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Upgrade ram to the latest release, the same way it was installed
+    Update,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::Update) = cli.command {
+        return update::run();
+    }
     if let Some(path) = cli.record {
         return record::frames(&path);
     }
@@ -50,7 +63,11 @@ fn main() -> Result<()> {
             }
         }
     };
-    run(Dashboard::new(source))
+    let mut dashboard = Dashboard::new(source);
+    if let Some(newer) = update::spawn_check() {
+        dashboard.watch_updates(newer);
+    }
+    run(dashboard)
 }
 
 fn run(mut dashboard: Dashboard) -> Result<()> {
