@@ -4,12 +4,13 @@
 use crate::canvas::{Canvas, Direction, Rect, Style, split, truncate, width_of};
 use crate::motion::{Spring, Transition, ease_out};
 use crate::sim::{CRIT, HIGH, Load, load_of};
-use crate::source::{AppInfo, OTHER, Source, hex};
+use crate::source::{AppInfo, OTHER, Signal, Source, hex};
 use chrono::{Local, TimeZone};
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::rc::Rc;
 
 const BG: Color = hex(0x0b0f10);
@@ -115,6 +116,12 @@ fn list_layout(rows: i32) -> (i32, i32) {
 
 #[derive(Clone, Debug)]
 enum EventText {
+    /// A signal the kill shortcut sent to an app's processes.
+    Kill {
+        name: String,
+        signal: Signal,
+        count: usize,
+    },
     /// An app growing or shrinking: its amount climbs while it grows.
     Move {
         name: String,
@@ -140,6 +147,14 @@ impl LogEvent {
         match &self.text {
             EventText::Move { name, amount } => format!("{name} {} GB", signed(amount.get(), 1)),
             EventText::Load { from, to } => format!("load {} → {}", from.as_str(), to.as_str()),
+            EventText::Kill {
+                name,
+                signal,
+                count,
+            } => {
+                let noun = if *count == 1 { "process" } else { "processes" };
+                format!("{name} {} → {count} {noun}", signal.name())
+            }
         }
     }
 }
@@ -154,6 +169,26 @@ pub enum Action {
     Redraw,
     None,
 }
+
+/// Sends a signal to one process: the real one calls kill(2), tests record what they're asked.
+pub type Sender = Box<dyn FnMut(u32, Signal) -> io::Result<()>>;
+
+/// A kill waiting for `y`.
+struct Confirm {
+    name: String,
+    pids: Vec<u32>,
+    signal: Signal,
+}
+
+/// A line the footer shows for a few seconds after a key: what a kill did, or why it couldn't.
+struct Notice {
+    text: String,
+    color: Color,
+    born: f64,
+}
+
+// How long a notice stays in the footer, in milliseconds.
+const NOTICE: f64 = 4000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -183,6 +218,13 @@ pub struct Dashboard {
     order: Vec<AppInfo>,
     // The apps that didn't fit on the screen this frame: they're shown together as "other".
     folded: Vec<AppInfo>,
+    send: Sender,
+    confirm: Option<Confirm>,
+    // Apps sent SIGTERM: killing one again while it's still listed sends SIGKILL.
+    terminated: HashSet<String>,
+    notice: Option<Notice>,
+    // The last frame's time, for notices raised by keys between frames.
+    last_now: f64,
 }
 
 impl Dashboard {
@@ -204,6 +246,11 @@ impl Dashboard {
             last_load: Load::Nominal,
             order: Vec::new(),
             folded: Vec::new(),
+            send: Box::new(crate::live::send_signal),
+            confirm: None,
+            terminated: HashSet::new(),
+            notice: None,
+            last_now: 0.0,
         };
         dashboard.replay();
         dashboard
@@ -212,6 +259,13 @@ impl Dashboard {
     /// Uses `wall` (milliseconds since the epoch) as the time the replay started.
     pub fn pin_clock(&mut self, wall: i64) {
         self.pinned_wall = Some(wall);
+    }
+
+    /// Sends signals with `send` instead of kill(2).
+    #[cfg(test)]
+    fn with_sender(mut self, send: Sender) -> Self {
+        self.send = send;
+        self
     }
 
     pub fn replay(&mut self) {
@@ -958,16 +1012,48 @@ impl Dashboard {
         }
     }
 
-    fn draw_footer(&self, c: &mut Canvas, area: Rect, time: f64) {
-        let hints: &[(&str, &str)] = if self.source.live() {
-            &[("↑↓", "select"), ("q", "quit")]
-        } else {
-            &[("↑↓", "select"), ("r", "replay"), ("q", "quit")]
-        };
+    fn draw_footer(&self, c: &mut Canvas, area: Rect, time: f64, now: f64) {
         let mut x = area.x;
-        for (keys, label) in hints {
-            x = Self::put(c, x, area.y, keys, MUTED, BG);
-            x = Self::put(c, x + 1, area.y, label, MUTED, BG) + 4;
+        if let Some(confirm) = &self.confirm {
+            // A kill waiting for `y` takes the whole hint line, in the color of what it does.
+            let count = confirm.pids.len();
+            let noun = if count == 1 { "process" } else { "processes" };
+            let (verb, color) = match confirm.signal {
+                Signal::Term => ("kill", YELLOW),
+                Signal::Kill => ("force kill", RED),
+            };
+            x = Self::put_bold(c, x, area.y, &format!("{verb} {}?", confirm.name), color);
+            let detail = format!("  {} to {count} {noun}", confirm.signal.name());
+            x = Self::put(c, x, area.y, &detail, MUTED, BG);
+            if confirm.signal == Signal::Kill {
+                x = Self::put(c, x, area.y, " (still running after SIGTERM)", MUTED, BG);
+            }
+            x = Self::put(c, x + 4, area.y, "y", FG, BG);
+            Self::put(
+                c,
+                x + 1,
+                area.y,
+                "confirm · any other key cancels",
+                MUTED,
+                BG,
+            );
+        } else {
+            let hints: &[(&str, &str)] = if self.source.live() {
+                &[("↑↓", "select"), ("x", "kill"), ("q", "quit")]
+            } else {
+                &[("↑↓", "select"), ("r", "replay"), ("q", "quit")]
+            };
+            for (keys, label) in hints {
+                x = Self::put(c, x, area.y, keys, MUTED, BG);
+                x = Self::put(c, x + 1, area.y, label, MUTED, BG) + 4;
+            }
+            if let Some(notice) = self
+                .notice
+                .as_ref()
+                .filter(|notice| now - notice.born < NOTICE)
+            {
+                Self::put(c, x, area.y, &notice.text, notice.color, BG);
+            }
         }
         let wall = clock(self.started_wall + (time * 1000.0) as i64);
         Self::put_right(c, area.x + area.columns, area.y, &wall, MUTED, BG);
@@ -982,6 +1068,7 @@ impl Dashboard {
                 .unwrap_or_else(|| Local::now().timestamp_millis());
             self.reveal.to(1.0);
         }
+        self.last_now = now;
         let time = (now - self.started) / 1000.0;
         self.source.tick(time);
         self.track(time, now);
@@ -1056,12 +1143,24 @@ impl Dashboard {
         } else {
             self.draw_apps(&mut c, panels, time, shown, now);
         }
-        self.draw_footer(&mut c, footer, time);
+        self.draw_footer(&mut c, footer, time, now);
     }
 
     pub fn key(&mut self, key: Key) -> Action {
+        if let Some(confirm) = self.confirm.take() {
+            if key == Key::Char('y') {
+                self.kill(confirm);
+            } else {
+                self.say("kill cancelled", MUTED);
+            }
+            return Action::Redraw;
+        }
         match key {
             Key::Char('q') | Key::Escape => return Action::Quit,
+            Key::Char('x') => {
+                self.ask_kill();
+                return Action::Redraw;
+            }
             Key::Char('r') if !self.source.live() => {
                 self.replay();
                 return Action::Redraw;
@@ -1087,6 +1186,109 @@ impl Dashboard {
             .clone();
         Action::Redraw
     }
+
+    fn say(&mut self, text: impl Into<String>, color: Color) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            color,
+            born: self.last_now,
+        });
+    }
+
+    /// Asks to signal the selected app's processes: SIGTERM, or SIGKILL if it outlived one.
+    fn ask_kill(&mut self) {
+        let Some(app) = self
+            .order
+            .iter()
+            .find(|app| app.name == self.selected)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.source.live() {
+            self.say("kill works on this machine's apps, not in --demo", MUTED);
+            return;
+        }
+        if app.group {
+            self.say(
+                format!("{} is many apps together: pick one app to kill", app.name),
+                MUTED,
+            );
+            return;
+        }
+        // Never ram itself, init or the kernel.
+        let me = std::process::id();
+        let pids: Vec<u32> = self
+            .source
+            .pids(&app.name)
+            .iter()
+            .copied()
+            .filter(|&pid| pid > 1 && pid != me)
+            .collect();
+        if pids.is_empty() {
+            self.say(format!("no processes of {} to kill", app.name), MUTED);
+            return;
+        }
+        let signal = if self.terminated.contains(&app.name) {
+            Signal::Kill
+        } else {
+            Signal::Term
+        };
+        self.confirm = Some(Confirm {
+            name: app.name,
+            pids,
+            signal,
+        });
+    }
+
+    fn kill(&mut self, confirm: Confirm) {
+        let (mut sent, mut denied, mut failed) = (0, 0, 0);
+        for &pid in &confirm.pids {
+            match (self.send)(pid, confirm.signal) {
+                Ok(()) => sent += 1,
+                // It exited since the last sample: nothing left to do.
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => denied += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        let name = confirm.name;
+        let signal = confirm.signal;
+        if sent > 0 {
+            match signal {
+                Signal::Term => self.terminated.insert(name.clone()),
+                Signal::Kill => self.terminated.remove(&name),
+            };
+            let started = self.started.max(0.0);
+            self.events.push(LogEvent {
+                wall: self.started_wall + (self.last_now - started) as i64,
+                born: self.last_now,
+                icon: "✕",
+                color: RED,
+                text: EventText::Kill {
+                    name: name.clone(),
+                    signal,
+                    count: sent,
+                },
+            });
+        }
+        let noun = |count: usize| if count == 1 { "process" } else { "processes" };
+        let mut text = if sent > 0 {
+            format!("sent {} to {sent} {} of {name}", signal.name(), noun(sent))
+        } else if denied + failed > 0 {
+            format!("couldn't signal {name}")
+        } else {
+            format!("{name} had already exited")
+        };
+        if denied > 0 {
+            text += &format!(" · {denied} not permitted (another user's)");
+        }
+        if failed > 0 {
+            text += &format!(" · {failed} failed");
+        }
+        let color = if denied + failed > 0 { RED } else { YELLOW };
+        self.say(text, color);
+    }
 }
 
 #[cfg(test)]
@@ -1106,8 +1308,12 @@ mod tests {
 
     impl TestApp {
         fn new(source: Box<dyn Source>, columns: u16, rows: u16) -> Self {
+            Self::with(Dashboard::new(source), columns, rows)
+        }
+
+        fn with(dashboard: Dashboard, columns: u16, rows: u16) -> Self {
             let mut app = Self {
-                dashboard: Dashboard::new(source),
+                dashboard,
                 buffer: Buffer::empty(Area::new(0, 0, columns, rows)),
                 now: 0.0,
             };
@@ -1346,5 +1552,157 @@ mod tests {
             slack.abs_diff(ardia / 2) <= 1,
             "slack {slack}, ardia {ardia}"
         );
+    }
+
+    /// A live-looking source whose apps run the given processes.
+    struct Running(Fixed, HashMap<String, Vec<u32>>);
+
+    impl Source for Running {
+        fn live(&self) -> bool {
+            true
+        }
+        fn machine(&self) -> &str {
+            "test"
+        }
+        fn total(&self) -> f64 {
+            self.0.total()
+        }
+        fn apps(&self) -> &[AppInfo] {
+            self.0.apps()
+        }
+        fn value(&self, name: &str, time: f64) -> f64 {
+            self.0.value(name, time)
+        }
+        fn used(&self, time: f64) -> f64 {
+            self.0.used(time)
+        }
+        fn largest(&self, name: &str, time: f64) -> f64 {
+            self.0.largest(name, time)
+        }
+        fn trend(&self, _: &str, _: f64) -> Option<Trend> {
+            None
+        }
+        fn pids(&self, name: &str) -> &[u32] {
+            self.1.get(name).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    type Sent = Rc<std::cell::RefCell<Vec<(u32, Signal)>>>;
+
+    /// A dashboard over Spotify (pids 40, 41 and ram's own) and Slack (pid 50, another user's).
+    fn killable() -> (TestApp, Sent) {
+        let apps = Fixed::new(&[
+            ("Spotify", 2.0, false),
+            ("Slack", 1.0, false),
+            ("system", 3.0, true),
+        ]);
+        let me = std::process::id();
+        let pids = HashMap::from([
+            ("Spotify".to_string(), vec![40, 41, me]),
+            ("Slack".to_string(), vec![50]),
+        ]);
+        let sent: Sent = Rc::default();
+        let log = sent.clone();
+        let dashboard = Dashboard::new(Box::new(Running(apps, pids))).with_sender(Box::new(
+            move |pid, signal| {
+                log.borrow_mut().push((pid, signal));
+                if pid == 50 {
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                } else {
+                    Ok(())
+                }
+            },
+        ));
+        let mut app = TestApp::with(dashboard, 130, 40);
+        app.run(500.0);
+        (app, sent)
+    }
+
+    fn footer(app: &TestApp) -> String {
+        screen(&app.buffer)
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn kill_asks_first_and_any_other_key_cancels() {
+        let (mut app, sent) = killable();
+        assert!(footer(&app).contains("x kill"), "{}", footer(&app));
+        app.press(Key::Char('x'));
+        assert!(
+            footer(&app).contains("kill Spotify?  SIGTERM to 2 processes"),
+            "{}",
+            footer(&app)
+        );
+        // Even q only cancels while a kill is waiting.
+        assert!(matches!(app.dashboard.key(Key::Char('q')), Action::Redraw));
+        app.draw();
+        assert!(footer(&app).contains("kill cancelled"), "{}", footer(&app));
+        assert!(sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn kill_sends_sigterm_then_sigkill_and_never_to_ram_itself() {
+        let (mut app, sent) = killable();
+        app.press(Key::Char('x'));
+        app.press(Key::Char('y'));
+        assert_eq!(*sent.borrow(), [(40, Signal::Term), (41, Signal::Term)]);
+        let screen = app.run(1500.0);
+        assert!(
+            screen.contains("sent SIGTERM to 2 processes of Spotify"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("✕ Spotify SIGTERM → 2 processes"),
+            "{screen}"
+        );
+
+        // Still listed: the next kill is SIGKILL.
+        app.press(Key::Char('x'));
+        assert!(
+            footer(&app).contains(
+                "force kill Spotify?  SIGKILL to 2 processes (still running after SIGTERM)"
+            ),
+            "{}",
+            footer(&app)
+        );
+        app.press(Key::Char('y'));
+        assert_eq!(sent.borrow()[2..], [(40, Signal::Kill), (41, Signal::Kill)]);
+    }
+
+    #[test]
+    fn kill_reports_processes_it_may_not_signal() {
+        let (mut app, _) = killable();
+        app.press(Key::Down);
+        app.press(Key::Char('x'));
+        app.press(Key::Char('y'));
+        let footer = footer(&app);
+        assert!(
+            footer.contains("couldn't signal Slack · 1 not permitted (another user's)"),
+            "{footer}"
+        );
+    }
+
+    #[test]
+    fn kill_refuses_groups_and_the_demo() {
+        let (mut app, sent) = killable();
+        app.press(Key::Down);
+        app.press(Key::Down);
+        app.press(Key::Char('x'));
+        assert!(
+            footer(&app).contains("system is many apps together"),
+            "{}",
+            footer(&app)
+        );
+
+        let mut demo = TestApp::new(Box::new(Scenario::new()), 130, 40);
+        demo.run(500.0);
+        assert!(!footer(&demo).contains("x kill"));
+        demo.press(Key::Char('x'));
+        assert!(footer(&demo).contains("not in --demo"), "{}", footer(&demo));
+        assert!(sent.borrow().is_empty());
     }
 }

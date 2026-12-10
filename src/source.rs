@@ -17,6 +17,22 @@ pub struct AppInfo {
     pub group: bool,
 }
 
+/// What the kill shortcut sends: SIGTERM asks a process to quit, SIGKILL ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Term,
+    Kill,
+}
+
+impl Signal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Signal::Term => "SIGTERM",
+            Signal::Kill => "SIGKILL",
+        }
+    }
+}
+
 /// How an app's memory moved: `amount` GB over `seconds`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trend {
@@ -39,6 +55,10 @@ pub trait Source {
     fn largest(&self, name: &str, time: f64) -> f64;
     /// How it is moving at `time`, or None while it holds steady.
     fn trend(&self, name: &str, time: f64) -> Option<Trend>;
+    /// The IDs of the processes an app runs, as last sampled: none for the demo and for groups.
+    fn pids(&self, _name: &str) -> &[u32] {
+        &[]
+    }
     /// Called every frame: a live source samples here.
     fn tick(&mut self, _time: f64) {}
 }

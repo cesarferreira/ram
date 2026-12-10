@@ -75,6 +75,7 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 | See this machine's memory | `ram` |
 | Replay the demo scenario | `ram --demo` |
 | Inspect another app | `↑` / `↓` |
+| Kill the selected app | `x`, then `y` to confirm. It sends SIGTERM; pressing `x` again while the app is still listed sends SIGKILL |
 | Replay the demo from the start | `r` (in `--demo`) |
 | Quit | `q` or `Esc` |
 | Run from source | `make dev` / `make demo` |
