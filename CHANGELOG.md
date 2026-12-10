@@ -6,17 +6,28 @@ All notable changes to this project will be documented in this file.
 
 ### 🚀 Features
 
-- Add make patch/minor/major release shortcuts
 - [**breaking**] Rewrite ram in Rust
 
 ### 💼 Other
 
-- Better spacing
 - Publish to crates.io as ram-cli
+
+### 📚 Documentation
+
+- Make the README install line pick the right platform
 
 ### ⚡ Performance
 
 - Read memory without spawning ps or vm_stat each second
+## [0.2.0] - 2026-12-10
+
+### 🚀 Features
+
+- Add make patch/minor/major release shortcuts
+
+### 💼 Other
+
+- Better spacing
 
 ### ⚙️ Miscellaneous Tasks
 
