@@ -82,8 +82,8 @@ Run `make` to list every target.
 
 `ram` samples once a second and keeps the last 30 seconds.
 
-- **Used** comes from `vm_stat` on macOS, counted the way Activity Monitor does: app memory, wired memory and compressed memory. On Linux it is `MemTotal − MemAvailable` from `/proc/meminfo`.
-- **Apps** come from `ps`. On macOS, every process inside an `.app` bundle counts toward that app. The list fills the panel, largest first, and the apps that don't fit are grouped as `other`.
+- **Used** comes from the kernel's page counts on macOS (the ones `vm_stat` prints), counted the way Activity Monitor does: app memory, wired memory and compressed memory. On Linux it is `MemTotal − MemAvailable` from `/proc/meminfo`.
+- **Apps** come from `/proc` on Linux, read directly without starting another process. On macOS they come from `ps`, which runs as root there and so can see root-owned processes such as `WindowServer`. On macOS, every process inside an `.app` bundle counts toward that app. The list fills the panel, largest first, and the apps that don't fit are grouped as `other`.
 - **system** is memory in use that no process accounts for: the kernel, wired memory and caches.
 - App sizes are resident memory (RSS). A page shared between processes counts once for each of them, so the apps can add up to more than **used**. When they do, `system` shows 0.
 

@@ -1,18 +1,22 @@
-// The machine's own memory: `ps` for what each app holds, and the kernel for what is in use. It
-// samples once a second on a background thread, so the screen never blocks, and keeps the last 30 s.
+// The machine's own memory: what each app holds, and what is in use. It samples once a second on a
+// background thread, so the screen never blocks, and keeps the last 30 s.
+//
+// Linux reads both from /proc. macOS reads what is in use from the kernel (host_statistics64), and
+// what each app holds from `ps`: ps runs setuid root there, so it can see the memory of root-owned
+// processes such as WindowServer, which an unprivileged process can't read directly.
 
 use crate::source::{AppInfo, OTHER, PALETTE, SYSTEM, Source, Trend};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use ratatui::style::Color;
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const EVERY: f64 = 1.0;
 const KEEP: f64 = 30.0;
-const PS: [&str; 3] = ["-A", "-o", "rss=,comm="];
+// The longest process name Linux keeps in `comm`; longer names are cut to this many bytes.
+const COMM: usize = 15;
 
 /// What one app's processes hold together, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -22,8 +26,33 @@ pub struct Holding {
     pub largest: f64,
 }
 
-/// Apps by name, in the order `ps` first listed them.
+/// Apps by name, in the order their first process was seen.
 pub type Holdings = Vec<(String, Holding)>;
+
+/// Adds processes up by app.
+#[derive(Default)]
+struct Tally {
+    apps: Holdings,
+    index: HashMap<String, usize>,
+}
+
+impl Tally {
+    /// Counts one process toward `name`; processes holding nothing are left out.
+    fn add(&mut self, name: String, bytes: f64) {
+        if bytes <= 0.0 {
+            return;
+        }
+        let apps = &mut self.apps;
+        let at = *self.index.entry(name.clone()).or_insert_with(|| {
+            apps.push((name, Holding::default()));
+            apps.len() - 1
+        });
+        let app = &mut apps[at].1;
+        app.bytes += bytes;
+        app.processes += 1;
+        app.largest = app.largest.max(bytes);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Sample {
@@ -49,9 +78,9 @@ pub fn app_of(command: &str) -> String {
 }
 
 /// `ps -A -o rss=,comm=` output, grouped by app. RSS is in KB; processes holding none are left out.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_ps(output: &str) -> Holdings {
-    let mut apps: Holdings = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut tally = Tally::default();
     for line in output.lines() {
         let line = line.trim();
         let Some(split) = line.find(char::is_whitespace) else {
@@ -65,65 +94,50 @@ pub fn parse_ps(output: &str) -> Holdings {
         let Ok(kb) = rss.parse::<f64>() else {
             continue;
         };
-        let bytes = kb * 1024.0;
-        if bytes <= 0.0 {
-            continue;
-        }
-        let name = app_of(command);
-        let at = *index.entry(name.clone()).or_insert_with(|| {
-            apps.push((name, Holding::default()));
-            apps.len() - 1
-        });
-        let app = &mut apps[at].1;
-        app.bytes += bytes;
-        app.processes += 1;
-        app.largest = app.largest.max(bytes);
+        tally.add(app_of(command), kb * 1024.0);
     }
-    apps
+    tally.apps
 }
 
-/// The first number after `label:` and whitespace, anywhere in `text`.
-fn number_after(text: &str, label: &str) -> Option<f64> {
-    let pattern = format!("{label}:");
-    let mut rest = text;
-    while let Some(at) = rest.find(&pattern) {
-        rest = &rest[at + pattern.len()..];
-        let trimmed = rest.trim_start();
-        if trimmed.len() == rest.len() {
-            continue;
-        }
-        let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(value) = digits.parse() {
-            return Some(value);
+/// The name a Linux process goes by: its `comm`, unless the kernel cut that at 15 bytes, then the
+/// longer name of its executable or of `argv[0]` that `comm` is the start of.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn linux_name(comm: &str, exe: Option<&str>, argv0: Option<&str>) -> String {
+    if comm.len() < COMM {
+        return comm.to_string();
+    }
+    let exe = exe.map(|path| path.strip_suffix(" (deleted)").unwrap_or(path));
+    // Some programs, Chrome among them, rewrite their command line into one string with spaces.
+    let argv0 = argv0.and_then(|arg| arg.split_whitespace().next());
+    for path in [exe, argv0].into_iter().flatten() {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.len() > comm.len() && name.starts_with(comm) {
+            return name.to_string();
         }
     }
-    None
+    comm.to_string()
 }
 
-/// Bytes in use from `vm_stat`, the way Activity Monitor counts them: app memory (anonymous pages
-/// that can't be purged), wired memory, and what the compressor holds.
-pub fn parse_vm_stat(output: &str) -> Option<f64> {
-    let page = output
-        .split("page size of ")
-        .nth(1)
-        .and_then(|rest| rest.split(" bytes").next())
-        .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(4096.0);
-    let pages = |label: &str| number_after(output, label);
-    let app = match pages("Anonymous pages") {
-        Some(anonymous) => anonymous - pages("Pages purgeable").unwrap_or(0.0),
-        None => pages("Pages active")?,
-    };
-    let used =
-        app + pages("Pages wired down")? + pages("Pages occupied by compressor").unwrap_or(0.0);
-    Some(used * page)
+/// Bytes in use the way Activity Monitor counts them, from the kernel's page counts: app memory
+/// (anonymous pages that can't be purged), wired memory, and what the compressor holds.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn activity_monitor_used(
+    anonymous: f64,
+    purgeable: f64,
+    wired: f64,
+    compressed: f64,
+    page: f64,
+) -> f64 {
+    (anonymous - purgeable + wired + compressed) * page
 }
 
 /// Bytes in use from `/proc/meminfo`: everything the kernel can't hand out without swapping.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_meminfo(text: &str) -> Option<f64> {
     Some((meminfo_field(text, "MemTotal")? - meminfo_field(text, "MemAvailable")?) * 1024.0)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn meminfo_field(text: &str, name: &str) -> Option<f64> {
     text.lines().find_map(|line| {
         let rest = line.strip_prefix(name)?.strip_prefix(':')?;
@@ -171,46 +185,175 @@ pub fn sample_of(
     )
 }
 
-fn read_ps() -> Result<Holdings> {
-    let output = Command::new("ps")
-        .args(PS)
-        .output()
-        .context("couldn't run ps")?;
-    if !output.status.success() {
-        bail!("ps exited with {}", output.status);
-    }
-    Ok(parse_ps(&String::from_utf8_lossy(&output.stdout)))
-}
+#[cfg(target_os = "linux")]
+mod system {
+    use super::{Holdings, Tally, linux_name, meminfo_field, parse_meminfo};
+    use anyhow::{Context, Result};
+    use std::fs;
 
-/// Bytes in use now, from whatever this system offers.
-fn used_bytes() -> Option<f64> {
-    if cfg!(target_os = "linux") {
-        return parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?);
+    /// What each app holds, from every process's `statm` in /proc.
+    pub fn apps() -> Result<Holdings> {
+        // SAFETY: sysconf only reads a system constant.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
+        let mut tally = Tally::default();
+        for entry in fs::read_dir("/proc").context("couldn't read /proc")? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .iter()
+                .all(u8::is_ascii_digit)
+            {
+                continue;
+            }
+            // A process can exit between listing /proc and reading it: it is skipped.
+            let dir = entry.path();
+            let Ok(statm) = fs::read_to_string(dir.join("statm")) else {
+                continue;
+            };
+            let Some(pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<f64>().ok())
+            else {
+                continue;
+            };
+            if pages <= 0.0 {
+                continue;
+            }
+            let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
+                continue;
+            };
+            let comm = comm.trim_end_matches('\n');
+            let name = if comm.len() < super::COMM {
+                comm.to_string()
+            } else {
+                let exe = fs::read_link(dir.join("exe"))
+                    .ok()
+                    .map(|path| path.to_string_lossy().into_owned());
+                let argv0 = fs::read(dir.join("cmdline")).ok().map(|line| {
+                    let first = line.split(|&byte| byte == 0).next().unwrap_or_default();
+                    String::from_utf8_lossy(first).into_owned()
+                });
+                linux_name(comm, exe.as_deref(), argv0.as_deref())
+            };
+            tally.add(name, pages * page);
+        }
+        Ok(tally.apps)
     }
-    if cfg!(target_os = "macos") {
-        let output = Command::new("vm_stat").output().ok()?;
-        return parse_vm_stat(&String::from_utf8_lossy(&output.stdout));
-    }
-    None
-}
 
-/// The machine's memory in bytes.
-fn total_bytes() -> Result<f64> {
-    if cfg!(target_os = "linux") {
-        let text =
-            std::fs::read_to_string("/proc/meminfo").context("couldn't read /proc/meminfo")?;
-        return meminfo_field(&text, "MemTotal")
+    /// Bytes in use now.
+    pub fn used() -> Option<f64> {
+        parse_meminfo(&fs::read_to_string("/proc/meminfo").ok()?)
+    }
+
+    /// The machine's memory in bytes.
+    pub fn total() -> Result<f64> {
+        let text = fs::read_to_string("/proc/meminfo").context("couldn't read /proc/meminfo")?;
+        meminfo_field(&text, "MemTotal")
             .map(|kb| kb * 1024.0)
-            .context("no MemTotal in /proc/meminfo");
+            .context("no MemTotal in /proc/meminfo")
     }
-    if cfg!(target_os = "macos") {
-        let output = Command::new("sysctl").args(["-n", "hw.memsize"]).output()?;
-        return String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .context("couldn't read hw.memsize");
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use super::{Holdings, activity_monitor_used, parse_ps};
+    use anyhow::{Context, Result, bail};
+    use mach2::host_info::{HOST_VM_INFO64_COUNT, host_flavor_t, host_info64_t};
+    use mach2::kern_return::KERN_SUCCESS;
+    use mach2::mach_host::host_statistics64;
+    use mach2::mach_init::mach_host_self;
+    use mach2::vm_statistics::vm_statistics64;
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    // From <mach/host_info.h>; mach2 doesn't define it.
+    const HOST_VM_INFO64: host_flavor_t = 4;
+
+    /// What each app holds, from `ps`.
+    pub fn apps() -> Result<Holdings> {
+        let output = Command::new("ps")
+            .args(["-A", "-o", "rss=,comm="])
+            .output()
+            .context("couldn't run ps")?;
+        if !output.status.success() {
+            bail!("ps exited with {}", output.status);
+        }
+        Ok(parse_ps(&String::from_utf8_lossy(&output.stdout)))
     }
-    bail!("ram reads memory on macOS and Linux only")
+
+    /// Bytes in use now, from the same counters `vm_stat` prints.
+    pub fn used() -> Option<f64> {
+        // mach_host_self adds a port reference each call: ask once.
+        static HOST: OnceLock<u32> = OnceLock::new();
+        // SAFETY: mach_host_self has no preconditions.
+        let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+        let mut stats = vm_statistics64::default();
+        let mut count = HOST_VM_INFO64_COUNT;
+        // SAFETY: `stats` is a vm_statistics64 and `count` is its size in integers, as the
+        // HOST_VM_INFO64 flavor expects.
+        let result = unsafe {
+            host_statistics64(
+                host,
+                HOST_VM_INFO64,
+                &mut stats as *mut vm_statistics64 as host_info64_t,
+                &mut count,
+            )
+        };
+        if result != KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: sysconf only reads a system constant.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
+        Some(activity_monitor_used(
+            f64::from(stats.internal_page_count),
+            f64::from(stats.purgeable_count),
+            f64::from(stats.wire_count),
+            f64::from(stats.compressor_page_count),
+            page,
+        ))
+    }
+
+    /// The machine's memory in bytes.
+    pub fn total() -> Result<f64> {
+        let mut bytes: u64 = 0;
+        let mut size = size_of::<u64>();
+        // SAFETY: hw.memsize is a u64, and `size` says how much room `bytes` has.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result != 0 {
+            bail!("couldn't read hw.memsize");
+        }
+        Ok(bytes as f64)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod system {
+    use super::Holdings;
+    use anyhow::{Result, bail};
+
+    pub fn apps() -> Result<Holdings> {
+        bail!("ram reads memory on macOS and Linux only")
+    }
+
+    pub fn used() -> Option<f64> {
+        None
+    }
+
+    pub fn total() -> Result<f64> {
+        bail!("ram reads memory on macOS and Linux only")
+    }
 }
 
 type Reading = Option<(f64, f64, Holdings)>;
@@ -229,9 +372,9 @@ pub struct Live {
 
 impl Live {
     pub fn new() -> Result<Self> {
-        let total = total_bytes()? / GB;
-        let apps = read_ps().context("can't read memory with ps")?;
-        let used = used_bytes().context("can't read the memory in use")?;
+        let total = system::total()? / GB;
+        let apps = system::apps().context("can't read what each app holds")?;
+        let used = system::used().context("can't read the memory in use")?;
         let machine = gethostname::gethostname().to_string_lossy().to_lowercase();
         let machine = machine
             .strip_suffix(".local")
@@ -354,9 +497,9 @@ impl Source for Live {
         self.last = time;
         let sender = self.sender.clone();
         thread::spawn(move || {
-            let reading = read_ps()
+            let reading = system::apps()
                 .ok()
-                .and_then(|apps| Some((time, used_bytes()?, apps)));
+                .and_then(|apps| Some((time, system::used()?, apps)));
             let _ = sender.send(reading);
         });
     }
@@ -412,21 +555,56 @@ mod tests {
     }
 
     #[test]
-    fn used_memory_comes_from_vm_stat_the_way_activity_monitor_counts_it() {
-        let output = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                               12000.
-Pages active:                            400000.
-Pages inactive:                          390000.
-Pages purgeable:                          10000.
-Pages wired down:                        150000.
-Pages occupied by compressor:             50000.
-Anonymous pages:                         410000.
-";
+    fn used_memory_on_macos_is_counted_the_way_activity_monitor_counts_it() {
+        // Anonymous 410000, purgeable 10000, wired 150000, compressed 50000, 16 KB pages.
         assert_eq!(
-            parse_vm_stat(output),
-            Some((410000.0 - 10000.0 + 150000.0 + 50000.0) * 16384.0)
+            activity_monitor_used(410000.0, 10000.0, 150000.0, 50000.0, 16384.0),
+            (410000.0 - 10000.0 + 150000.0 + 50000.0) * 16384.0
         );
-        assert_eq!(parse_vm_stat("nothing here"), None);
+    }
+
+    #[test]
+    fn linux_names_cut_at_15_bytes_are_restored_from_the_executable_or_argv0() {
+        assert_eq!(linux_name("node", Some("/usr/bin/node"), None), "node");
+        assert_eq!(
+            linux_name(
+                "systemd-journal",
+                Some("/usr/lib/systemd/systemd-journald"),
+                None
+            ),
+            "systemd-journald"
+        );
+        // Another user's process: no executable link, but argv[0] is readable.
+        assert_eq!(
+            linux_name(
+                "gnome-shell-cal",
+                None,
+                Some("/usr/libexec/gnome-shell-calendar-server")
+            ),
+            "gnome-shell-calendar-server"
+        );
+        // A rewritten command line, and a deleted executable.
+        assert_eq!(
+            linux_name(
+                "chrome_crashpad",
+                None,
+                Some("/opt/chrome/chrome_crashpad_handler --monitor-self")
+            ),
+            "chrome_crashpad_handler"
+        );
+        assert_eq!(
+            linux_name(
+                "code-insiders-x",
+                Some("/opt/code-insiders-x64 (deleted)"),
+                None
+            ),
+            "code-insiders-x64"
+        );
+        // Nothing longer that matches: keep comm.
+        assert_eq!(
+            linux_name("kworker/R-netns", None, Some("")),
+            "kworker/R-netns"
+        );
     }
 
     #[test]
@@ -457,5 +635,53 @@ Anonymous pages:                         410000.
         assert!((sample.values["system"] - (10.0 - 7.8)).abs() < 1e-9);
         // Shared pages can make the apps add up to more than is in use: system never goes negative.
         assert_eq!(sample_of(3.0, GB, &apps).0.values["system"], 0.0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn proc_sees_this_process_under_its_full_name() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let apps = system::apps().unwrap();
+        let this = apps.iter().find(|(app, _)| *app == name);
+        assert!(
+            this.is_some_and(|(_, held)| held.bytes > 0.0),
+            "{name} not in /proc reading"
+        );
+    }
+
+    #[test]
+    #[ignore = "prints the /proc reading next to ps; run with --ignored --nocapture"]
+    fn proc_matches_ps() {
+        let apps = system::apps().unwrap();
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "rss=,comm="])
+            .output()
+            .unwrap();
+        let ps = parse_ps(&String::from_utf8_lossy(&output.stdout));
+        let sum = |apps: &Holdings| apps.iter().map(|(_, held)| held.bytes).sum::<f64>() / GB;
+        let count = |apps: &Holdings| apps.iter().map(|(_, held)| held.processes).sum::<u32>();
+        println!(
+            "proc: {:.2} GB in {} processes, {} apps",
+            sum(&apps),
+            count(&apps),
+            apps.len()
+        );
+        println!(
+            "ps:   {:.2} GB in {} processes, {} apps",
+            sum(&ps),
+            count(&ps),
+            ps.len()
+        );
+        let restored: Vec<&String> = apps
+            .iter()
+            .map(|(app, _)| app)
+            .filter(|app| app.len() > COMM)
+            .collect();
+        println!("names longer than comm: {restored:?}");
     }
 }

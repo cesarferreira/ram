@@ -21,7 +21,7 @@ const FPS: u64 = 30;
     version,
     about = "See which app is eating your memory, as it happens",
     long_about = "See which app is eating your memory, as it happens.\n\n\
-                  Shows this machine's memory, sampled from ps every second.",
+                  Shows this machine's memory, sampled every second.",
     after_help = "Keys: ↑/↓ or k/j select an app, r replays the demo, q or Esc quits."
 )]
 struct Cli {
