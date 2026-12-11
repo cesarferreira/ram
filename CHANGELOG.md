@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [unreleased]
+
+### 🐛 Bug Fixes
+
+- Show wired memory in the macOS system row even when app RSS exceeds used memory
+
 ## [0.6.0] - 2026-12-11
 
 ### 🚀 Features

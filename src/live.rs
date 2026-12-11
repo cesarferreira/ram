@@ -78,6 +78,12 @@ pub struct Sample {
     pub cpu: HashMap<String, f64>,
 }
 
+struct Memory {
+    used: f64,
+    /// Wired bytes reported by macOS.
+    wired: Option<f64>,
+}
+
 /// The app a command belongs to: on macOS the outermost `.app` bundle in its path, so Chrome's
 /// helpers count as Chrome; otherwise the executable's name.
 pub fn app_of(command: &str) -> String {
@@ -182,17 +188,13 @@ pub fn linux_name(comm: &str, exe: Option<&str>, argv0: Option<&str>) -> String 
     comm.to_string()
 }
 
-/// Bytes in use the way Activity Monitor counts them, from the kernel's page counts: app memory
-/// (anonymous pages that can't be purged), wired memory, and what the compressor holds.
+/// Activity Monitor's used memory and the system's wired memory, from the kernel's page counts.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn activity_monitor_used(
-    anonymous: f64,
-    purgeable: f64,
-    wired: f64,
-    compressed: f64,
-    page: f64,
-) -> f64 {
-    (anonymous - purgeable + wired + compressed) * page
+fn macos_memory(anonymous: f64, purgeable: f64, wired: f64, compressed: f64, page: f64) -> Memory {
+    Memory {
+        used: (anonymous - purgeable + wired + compressed) * page,
+        wired: Some(wired * page),
+    }
 }
 
 /// Bytes in use from `/proc/meminfo`: everything the kernel can't hand out without swapping.
@@ -213,11 +215,10 @@ fn meminfo_field(text: &str, name: &str) -> Option<f64> {
     })
 }
 
-/// One sample: every app, largest first, and what no process holds as "system". The dashboard
-/// folds the apps that don't fit on the screen into "other".
-pub fn sample_of(
+/// One sample: every app, largest first, and the "system" row.
+fn sample_of(
     time: f64,
-    used: f64,
+    memory: Memory,
     apps: &Holdings,
 ) -> (Sample, Vec<String>, HashMap<String, u32>) {
     let mut ranked: Vec<&(String, Holding)> = apps.iter().collect();
@@ -232,15 +233,18 @@ pub fn sample_of(
         largest.insert(name.clone(), app.largest / GB);
         processes.insert(name.clone(), app.processes);
     }
-    // Shared pages count once per process in RSS, so the apps can add up to more than is in use.
-    values.insert("system".into(), (used - held).max(0.0) / GB);
+    // On Linux, shared pages can make the summed app RSS exceed used memory.
+    let system = memory
+        .wired
+        .unwrap_or_else(|| (memory.used - held).max(0.0));
+    values.insert("system".into(), system / GB);
     largest.insert("system".into(), 0.0);
     processes.insert("system".into(), 0);
     let listed = ranked.iter().map(|(name, _)| name.clone()).collect();
     (
         Sample {
             time,
-            used: used / GB,
+            used: memory.used / GB,
             values,
             largest,
             cpu: HashMap::new(),
@@ -252,7 +256,7 @@ pub fn sample_of(
 
 #[cfg(target_os = "linux")]
 mod system {
-    use super::{Holdings, Tally, linux_name, meminfo_field, parse_meminfo};
+    use super::{Holdings, Memory, Tally, linux_name, meminfo_field, parse_meminfo};
     use anyhow::{Context, Result};
     use std::collections::HashSet;
     use std::fs;
@@ -387,8 +391,11 @@ mod system {
     }
 
     /// Bytes in use now.
-    pub fn used() -> Option<f64> {
-        parse_meminfo(&fs::read_to_string("/proc/meminfo").ok()?)
+    pub fn memory() -> Option<Memory> {
+        Some(Memory {
+            used: parse_meminfo(&fs::read_to_string("/proc/meminfo").ok()?)?,
+            wired: None,
+        })
     }
 
     /// The machine's memory in bytes.
@@ -402,7 +409,7 @@ mod system {
 
 #[cfg(target_os = "macos")]
 mod system {
-    use super::{Holdings, activity_monitor_used, parse_ps};
+    use super::{Holdings, Memory, macos_memory, parse_ps};
     use anyhow::{Context, Result, bail};
     use mach2::host_info::{HOST_VM_INFO64_COUNT, host_flavor_t, host_info64_t};
     use mach2::kern_return::KERN_SUCCESS;
@@ -427,8 +434,8 @@ mod system {
         Ok(parse_ps(&String::from_utf8_lossy(&output.stdout)))
     }
 
-    /// Bytes in use now, from the same counters `vm_stat` prints.
-    pub fn used() -> Option<f64> {
+    /// Used and wired memory, from the same counters `vm_stat` prints.
+    pub fn memory() -> Option<Memory> {
         // mach_host_self adds a port reference each call: ask once.
         static HOST: OnceLock<u32> = OnceLock::new();
         // SAFETY: mach_host_self has no preconditions.
@@ -450,7 +457,7 @@ mod system {
         }
         // SAFETY: sysconf only reads a system constant.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
-        Some(activity_monitor_used(
+        Some(macos_memory(
             f64::from(stats.internal_page_count),
             f64::from(stats.purgeable_count),
             f64::from(stats.wire_count),
@@ -501,14 +508,14 @@ mod system {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod system {
-    use super::Holdings;
+    use super::{Holdings, Memory};
     use anyhow::{Result, bail};
 
     pub fn apps() -> Result<Holdings> {
         bail!("ram reads memory on macOS and Linux only")
     }
 
-    pub fn used() -> Option<f64> {
+    pub fn memory() -> Option<Memory> {
         None
     }
 
@@ -856,7 +863,7 @@ pub fn send_signal(pid: u32, signal: Signal) -> io::Result<()> {
     }
 }
 
-type Reading = Option<(f64, f64, Holdings)>;
+type Reading = Option<(f64, Memory, Holdings)>;
 
 #[derive(Clone, Debug)]
 struct RawProcess {
@@ -896,7 +903,7 @@ impl Live {
     pub fn new() -> Result<Self> {
         let total = system::total()? / GB;
         let apps = system::apps().context("can't read what each app holds")?;
-        let used = system::used().context("can't read the memory in use")?;
+        let memory = system::memory().context("can't read the memory in use")?;
         let machine = gethostname::gethostname().to_string_lossy().to_lowercase();
         let machine = machine
             .strip_suffix(".local")
@@ -925,7 +932,7 @@ impl Live {
             receiver,
         };
         // The first sample is read before the first frame, so the screen never starts empty.
-        live.record(0.0, used, &apps);
+        live.record(0.0, memory, &apps);
         Ok(live)
     }
 
@@ -985,8 +992,8 @@ impl Live {
         }
     }
 
-    fn record(&mut self, time: f64, used: f64, apps: &Holdings) {
-        let (mut sample, listed, processes) = sample_of(time, used, apps);
+    fn record(&mut self, time: f64, memory: Memory, apps: &Holdings) {
+        let (mut sample, listed, processes) = sample_of(time, memory, apps);
         if let Some(before) = self.cpu_at.filter(|before| time > *before) {
             let dt = (time - before).max(0.001);
             sample.cpu = cpu_of(apps, &self.cpu, dt);
@@ -1154,8 +1161,8 @@ impl Source for Live {
         self.refresh_tab_titles(time);
         while let Ok(reading) = self.receiver.try_recv() {
             self.busy = false;
-            if let Some((at, used, apps)) = reading {
-                self.record(at, used, &apps);
+            if let Some((at, memory, apps)) = reading {
+                self.record(at, memory, &apps);
             }
         }
         if self.busy || time - self.last < EVERY {
@@ -1167,7 +1174,7 @@ impl Source for Live {
         thread::spawn(move || {
             let reading = system::apps()
                 .ok()
-                .and_then(|apps| Some((time, system::used()?, apps)));
+                .and_then(|apps| Some((time, system::memory()?, apps)));
             let _ = sender.send(reading);
         });
     }
@@ -1289,9 +1296,19 @@ mod tests {
     fn used_memory_on_macos_is_counted_the_way_activity_monitor_counts_it() {
         // Anonymous 410000, purgeable 10000, wired 150000, compressed 50000, 16 KB pages.
         assert_eq!(
-            activity_monitor_used(410000.0, 10000.0, 150000.0, 50000.0, 16384.0),
+            macos_memory(410000.0, 10000.0, 150000.0, 50000.0, 16384.0).used,
             (410000.0 - 10000.0 + 150000.0 + 50000.0) * 16384.0
         );
+    }
+
+    #[test]
+    fn macos_system_keeps_its_wired_memory_when_app_rss_exceeds_used() {
+        let apps =
+            parse_ps("123 10485760 0:00.00 /Applications/Browser.app/Contents/MacOS/Browser");
+        let memory = macos_memory(410000.0, 10000.0, 150000.0, 50000.0, 16384.0);
+        let (sample, _, _) = sample_of(1.0, memory, &apps);
+        assert!(sample.values["Browser"] > sample.used);
+        assert_eq!(sample.values["system"], 150000.0 * 16384.0 / GB);
     }
 
     #[test]
@@ -1363,13 +1380,14 @@ mod tests {
                 )
             })
             .collect();
-        let (sample, listed, processes) = sample_of(3.0, 10.0 * GB, &apps);
+        let memory = |used| Memory { used, wired: None };
+        let (sample, listed, processes) = sample_of(3.0, memory(10.0 * GB), &apps);
         assert_eq!(listed.len(), 12);
         assert_eq!(listed[0], "app0");
         assert_eq!(processes.get("app11"), Some(&1));
         assert!((sample.values["system"] - (10.0 - 7.8)).abs() < 1e-9);
         // Shared pages can make the apps add up to more than is in use: system never goes negative.
-        assert_eq!(sample_of(3.0, GB, &apps).0.values["system"], 0.0);
+        assert_eq!(sample_of(3.0, memory(GB), &apps).0.values["system"], 0.0);
     }
 
     #[test]

@@ -924,6 +924,8 @@ impl Dashboard {
                 app.processes,
                 gb(value)
             )
+        } else if cfg!(target_os = "macos") && self.source.live() && app.name == "system" {
+            format!("{} GB · {share}% of used · wired memory", gb(value))
         } else {
             format!(
                 "{} GB · {share}% of used · not held by any one process",
