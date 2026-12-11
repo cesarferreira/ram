@@ -2,7 +2,7 @@
 // noise until a few of them grow or shrink. Everything is a function of time in seconds since the
 // replay started, so history is computed rather than stored, and negative times are the baseline.
 
-use crate::source::{AppInfo, Source, Trend, hex};
+use crate::source::{AppInfo, ProcessInfo, Source, Trend, hex};
 use ratatui::style::Color;
 
 /// A change in one app's memory: `amount` GB over `duration` seconds from `at`.
@@ -264,6 +264,101 @@ impl Source for Scenario {
             amount: spike.amount * progress_of(spike, time),
             seconds: spike.duration.min(time - spike.at),
         })
+    }
+    fn processes(&self, name: &str, time: f64) -> Vec<ProcessInfo> {
+        let index = index_of(name);
+        let Some(app) = APPS.get(index) else {
+            return Vec::new();
+        };
+        if app.group || app.processes == 0 {
+            return Vec::new();
+        }
+        let total_mem = value_at(index, time);
+        let total_cpu = cpu_at(index, time);
+        let spike_mem = grown(app, time);
+        let templates: &[(&str, &str)] = match app.name {
+            "Google Chrome" => &[
+                ("Tab (Renderer)", "--type=renderer --renderer-client-id=12"),
+                ("GPU", "--type=gpu-process --gpu-preferences"),
+                ("Browser (main)", "Google Chrome"),
+                ("Tab (Renderer)", "--type=renderer --renderer-client-id=8"),
+                ("Tab (Renderer)", "--type=renderer --renderer-client-id=15"),
+                ("Extension", "--type=renderer --extension-process"),
+                (
+                    "Network",
+                    "--type=utility --utility-sub-type=network.mojom.NetworkService",
+                ),
+                (
+                    "Storage",
+                    "--type=utility --utility-sub-type=storage.mojom.StorageService",
+                ),
+            ],
+            "Cursor" => &[
+                (
+                    "extensionHost",
+                    "--ms-enable-electron-run-as-node extensionHost",
+                ),
+                ("Renderer", "--type=renderer --vscode-window-kind=main"),
+                ("tsserver", "--ms-enable-electron-run-as-node tsserver.js"),
+                ("GPU", "--type=gpu-process"),
+                ("ptyHost", "--ms-enable-electron-run-as-node ptyHost"),
+            ],
+            "Docker Desktop" => &[
+                (
+                    "com.docker.virtualization",
+                    "com.docker.virtualization --memory 4096",
+                ),
+                ("com.docker.backend", "com.docker.backend"),
+                ("Docker Desktop", "Docker Desktop"),
+                ("com.docker.build", "com.docker.build"),
+            ],
+            "node" => &[
+                ("vite", "node node_modules/.bin/vite --port 3000"),
+                ("next-server", "node server.js"),
+                ("eslint", "node eslint-worker.js"),
+            ],
+            _ => &[],
+        };
+        let count = app.processes as usize;
+        // First process holds `largest` + any active spike; the rest share the remaining memory.
+        let first_mem = (app.largest + spike_mem).clamp(0.01, total_mem);
+        let rest_mem = (total_mem - first_mem).max(0.0);
+        let weights: Vec<f64> = (1..count).map(|i| 1.0 / (i as f64 + 0.6)).collect();
+        let weight_sum: f64 = weights.iter().sum::<f64>().max(1e-9);
+        let base_pid = 1000 + (index as u32 + 1) * 100;
+        let mut list = Vec::with_capacity(count);
+        for i in 0..count {
+            let mem = if i == 0 {
+                first_mem
+            } else {
+                rest_mem * weights[i - 1] / weight_sum
+            };
+            let share = mem / total_mem.max(0.001);
+            let (label, detail) = if let Some(&(l, d)) = templates.get(i) {
+                (l.to_string(), d.to_string())
+            } else if app.name == "Google Chrome" {
+                (
+                    "Tab (Renderer)".to_string(),
+                    format!("--type=renderer --renderer-client-id={}", i + 16),
+                )
+            } else if count == 1 {
+                (app.name.to_string(), app.name.to_string())
+            } else {
+                (
+                    format!("{} worker {}", app.name, i + 1),
+                    format!("{} --worker={}", app.name, i + 1),
+                )
+            };
+            list.push(ProcessInfo {
+                pid: base_pid + i as u32,
+                label,
+                detail,
+                memory: mem,
+                cpu: total_cpu.map(|c| c * share),
+            });
+        }
+        list.sort_by(|a, b| b.memory.total_cmp(&a.memory).then(a.pid.cmp(&b.pid)));
+        list
     }
 }
 

@@ -33,6 +33,20 @@ impl Signal {
     }
 }
 
+/// One process belonging to an app, shown when drilling into that app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    /// Short human-readable label (e.g. "Tab (Renderer)", "GPU", "Network", or command name).
+    pub label: String,
+    /// Full command line or detail shown in the inspector footer.
+    pub detail: String,
+    /// Memory held, in GB.
+    pub memory: f64,
+    /// CPU use in percent of one core, or None when unknown.
+    pub cpu: Option<f64>,
+}
+
 /// How an app's memory moved: `amount` GB over `seconds`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trend {
@@ -64,6 +78,12 @@ pub trait Source {
     fn cpu(&self, _name: &str, _time: f64) -> Option<f64> {
         None
     }
+    /// The individual processes of `name`, largest memory first. Empty for groups.
+    fn processes(&self, _name: &str, _time: f64) -> Vec<ProcessInfo> {
+        Vec::new()
+    }
+    /// Tells a live source which app is currently being inspected so it can resolve command lines.
+    fn inspect(&mut self, _name: Option<&str>) {}
     /// Called every frame: a live source samples here.
     fn tick(&mut self, _time: f64) {}
 }

@@ -4,7 +4,7 @@
 use crate::canvas::{Canvas, Direction, Rect, Style, split, truncate, width_of};
 use crate::motion::{Spring, Transition, ease_out};
 use crate::sim::{CRIT, HIGH, Load, load_of};
-use crate::source::{AppInfo, OTHER, Signal, Source, hex};
+use crate::source::{AppInfo, OTHER, ProcessInfo, Signal, Source, hex};
 use chrono::{Local, TimeZone};
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
@@ -86,6 +86,14 @@ fn mix(from: Color, to: Color, amount: f64) -> Color {
 
 fn gb(value: f64) -> String {
     format!("{value:.2}")
+}
+
+fn mem_label(value_gb: f64) -> String {
+    if value_gb >= 1.0 {
+        format!("{value_gb:.2} GB")
+    } else {
+        format!("{:.0} MB", round(value_gb * 1024.0))
+    }
 }
 
 fn signed(value: f64, digits: usize) -> String {
@@ -179,6 +187,17 @@ struct Confirm {
     name: String,
     pids: Vec<u32>,
     signal: Signal,
+    /// Set when killing one individual process from the drill-down view.
+    pid_only: Option<u32>,
+}
+
+/// The drill-down view showing the individual processes of one app.
+struct Drill {
+    app: String,
+    color: Color,
+    selected: Option<u32>,
+    scroll: usize,
+    processes: Vec<ProcessInfo>,
 }
 
 /// A line the footer shows for a few seconds after a key: what a kill did, or why it couldn't.
@@ -195,6 +214,9 @@ const NOTICE: f64 = 4000.0;
 pub enum Key {
     Up,
     Down,
+    Enter,
+    Backspace,
+    Left,
     Char(char),
     Escape,
 }
@@ -213,6 +235,7 @@ pub struct Dashboard {
     // A wall clock to use instead of the real one, for recordings.
     pinned_wall: Option<i64>,
     selected: String,
+    drill: Option<Drill>,
     events: Vec<LogEvent>,
     moves: HashMap<String, Move>,
     last_load: Load,
@@ -223,6 +246,8 @@ pub struct Dashboard {
     confirm: Option<Confirm>,
     // Apps sent SIGTERM: killing one again while it's still listed sends SIGKILL.
     terminated: HashSet<String>,
+    // Individual PIDs sent SIGTERM from the drill-down view.
+    terminated_pids: HashSet<u32>,
     notice: Option<Notice>,
     // The last frame's time, for notices raised by keys between frames.
     last_now: f64,
@@ -245,6 +270,7 @@ impl Dashboard {
             started_wall: Local::now().timestamp_millis(),
             pinned_wall: None,
             selected: String::new(),
+            drill: None,
             events: Vec::new(),
             moves: HashMap::new(),
             last_load: Load::Nominal,
@@ -253,6 +279,7 @@ impl Dashboard {
             send: Box::new(crate::live::send_signal),
             confirm: None,
             terminated: HashSet::new(),
+            terminated_pids: HashSet::new(),
             notice: None,
             last_now: 0.0,
             updates: None,
@@ -961,7 +988,222 @@ impl Dashboard {
         }
     }
 
+    fn draw_processes(&mut self, c: &mut Canvas, rect: Rect, time: f64) {
+        let Some(app_name) = self.drill.as_ref().map(|d| d.app.clone()) else {
+            return;
+        };
+        let processes = self.source.processes(&app_name, time);
+        let drill = self.drill.as_mut().unwrap();
+        drill.processes = processes;
+
+        let border = Style {
+            fg: BORDER,
+            bg: BG,
+            bold: false,
+        };
+        let title_style = Style {
+            fg: MUTED,
+            bg: BG,
+            bold: false,
+        };
+        let count = drill.processes.len();
+        let noun = if count == 1 { "PROCESS" } else { "PROCESSES" };
+        let title = format!("{} · {count} {noun}", drill.app.to_uppercase());
+        let inner = c.boxed(rect, border, &title, title_style);
+        let area = inner.inset(1, 1);
+        if area.rows < 4 || area.columns < 30 {
+            return;
+        }
+        let end = area.x + area.columns;
+        let pid_end = area.x + 8;
+        let name_x = pid_end + 2;
+        let has_cpu = drill.processes.iter().any(|p| p.cpu.is_some());
+        let cpu_columns = 6;
+        let base_name_columns = 15;
+        let show_cpu = has_cpu && end - cpu_columns - 16 - name_x >= base_name_columns + 1 + 6;
+        let cpu_end = end;
+        let share_end = if show_cpu { cpu_end - cpu_columns } else { end };
+        let used_end = share_end - 6;
+        let bar_end = used_end - 10;
+
+        Self::put_right(c, pid_end, area.y, "PID", MUTED, BG);
+        Self::put(c, name_x, area.y, "PROCESS", MUTED, BG);
+        Self::put_right(c, used_end, area.y, "USED", MUTED, BG);
+        Self::put_right(c, share_end, area.y, "SHARE", MUTED, BG);
+        if show_cpu {
+            Self::put_right(c, cpu_end, area.y, "CPU", MUTED, BG);
+        }
+        Self::rule(c, area.x, area.y + 1, area.columns);
+
+        let (footer, room) = list_layout(area.rows);
+        let room_usize = room.max(1) as usize;
+        let list_y = area.y + 2;
+
+        if drill.processes.is_empty() {
+            Self::put(
+                c,
+                area.x + 2,
+                list_y,
+                "no running processes · press esc to go back",
+                MUTED,
+                BG,
+            );
+            return;
+        }
+
+        // Keep selection anchored to a valid PID.
+        let selected_idx = drill
+            .selected
+            .and_then(|pid| drill.processes.iter().position(|p| p.pid == pid))
+            .unwrap_or(0);
+        drill.selected = Some(drill.processes[selected_idx].pid);
+
+        // Keep the selected row visible in the scroll window.
+        if selected_idx < drill.scroll {
+            drill.scroll = selected_idx;
+        } else if selected_idx >= drill.scroll + room_usize {
+            drill.scroll = selected_idx + 1 - room_usize;
+        }
+        let max_scroll = count.saturating_sub(room_usize);
+        if drill.scroll > max_scroll {
+            drill.scroll = max_scroll;
+        }
+
+        let visible_end = (drill.scroll + room_usize).min(count);
+        let list_rows = (visible_end - drill.scroll) as i32;
+        let list = Rect::new(area.x, list_y, area.columns, list_rows.max(1));
+
+        let app_total: f64 = drill
+            .processes
+            .iter()
+            .map(|p| p.memory)
+            .sum::<f64>()
+            .max(0.001);
+        let scale = (drill.processes[0].memory.max(0.001)) * 1.08;
+        let mut longest_name = base_name_columns;
+        for proc in &drill.processes[drill.scroll..visible_end] {
+            longest_name = longest_name.max(width_of(&proc.label));
+        }
+        let name_and_bar = (bar_end - name_x).max(1);
+        let name_limit = base_name_columns.max(name_and_bar * 2 / 3);
+        let name_columns = longest_name.min(name_limit).min(name_and_bar);
+        let bar_x = name_x + name_columns + 1;
+        let bar_columns = bar_end - bar_x;
+
+        for (offset, proc) in drill.processes[drill.scroll..visible_end]
+            .iter()
+            .enumerate()
+        {
+            let y = list_y + offset as i32;
+            let is_selected = drill.scroll + offset == selected_idx;
+            let bg = if is_selected { SELECTED } else { BG };
+            if is_selected {
+                c.paint(Rect::new(area.x, y, area.columns, 1), SELECTED);
+                Self::put(c, area.x, y, "▎", YELLOW, SELECTED);
+            }
+            Self::put_right(c, pid_end, y, &proc.pid.to_string(), MUTED, bg);
+            let label_style = Style {
+                fg: FG,
+                bg,
+                bold: is_selected,
+            };
+            c.text(
+                name_x,
+                y,
+                &truncate(&proc.label, name_columns),
+                label_style,
+                Some(list),
+            );
+            if bar_columns > 2 {
+                let filled =
+                    (proc.memory / scale * bar_columns as f64).clamp(0.0, bar_columns as f64);
+                let whole = filled.floor();
+                let half = if filled - whole >= 0.5 { "╴" } else { "" };
+                Self::put(c, bar_x, y, &"─".repeat(bar_columns as usize), RULE, bg);
+                let bar = format!("{}{half}", "─".repeat(whole as usize));
+                Self::put(c, bar_x, y, &bar, drill.color, bg);
+            }
+            Self::put_right(c, used_end, y, &mem_label(proc.memory), FG, bg);
+            let share = round(proc.memory / app_total * 100.0);
+            Self::put_right(c, share_end, y, &format!("{share}%"), MUTED, bg);
+            match proc.cpu.filter(|_| show_cpu) {
+                Some(cpu) => {
+                    let color = if cpu >= 100.0 {
+                        YELLOW
+                    } else if cpu >= 25.0 {
+                        FG
+                    } else {
+                        MUTED
+                    };
+                    Self::put_right(c, cpu_end, y, &format!("{}%", round(cpu)), color, bg);
+                }
+                None if show_cpu => {
+                    Self::put_right(c, cpu_end - 1, y, "·", DIM, bg);
+                }
+                None => {}
+            }
+        }
+
+        if footer == 0 {
+            return;
+        }
+        let fy = list_y + room.min(count as i32);
+        Self::rule(c, area.x, fy, area.columns);
+        if count > room_usize {
+            let range = format!(" {}-{} of {count} ", drill.scroll + 1, visible_end);
+            Self::put_right(c, end, fy, &range, MUTED, BG);
+        }
+        let proc = &drill.processes[selected_idx];
+        let share = round(proc.memory / app_total * 100.0);
+        let x = Self::put(c, area.x, fy + 1, "INSPECT", MUTED, BG);
+        let pid_text = format!("pid {}", proc.pid);
+        let pid_x_end = Self::put(c, x + 3, fy + 1, &pid_text, FG, BG);
+        let summary = format!(
+            "{} · {} · {share}% of {}",
+            proc.label,
+            mem_label(proc.memory),
+            drill.app
+        );
+        c.text(
+            pid_x_end + 3,
+            fy + 1,
+            &summary,
+            Style {
+                fg: MUTED,
+                bg: BG,
+                bold: false,
+            },
+            Some(area),
+        );
+        if footer < 5 {
+            return;
+        }
+        Self::put(c, area.x, fy + 3, "CMD", MUTED, BG);
+        let cmd_room = (area.columns - 10).max(1);
+        c.text(
+            area.x + 10,
+            fy + 3,
+            &truncate(&proc.detail, cmd_room),
+            Style {
+                fg: FG,
+                bg: BG,
+                bold: false,
+            },
+            Some(area),
+        );
+        Self::put(c, area.x, fy + 4, "BACK", MUTED, BG);
+        let hint = if self.source.live() {
+            "esc returns to apps · x kills this process"
+        } else {
+            "esc returns to apps"
+        };
+        Self::put(c, area.x + 10, fy + 4, hint, MUTED, BG);
+    }
+
     fn draw_chart(&mut self, c: &mut Canvas, plot: Rect, time: f64, now: f64) {
+        if plot.rows <= 0 || plot.columns <= 0 {
+            return;
+        }
         c.paint(plot, PLOT);
         let total = self.source.total();
         let low = total * FLOOR;
@@ -1034,7 +1276,7 @@ impl Dashboard {
             title,
         );
         let area = inner.inset(1, 1);
-        if area.rows < 6 || area.columns < 16 {
+        if area.rows < 7 || area.columns < 16 {
             return;
         }
         let event_rows = ((area.rows as f64 * 0.3).floor() as i32).max(3);
@@ -1109,10 +1351,31 @@ impl Dashboard {
                 BG,
             );
         } else {
-            let hints: &[(&str, &str)] = if self.source.live() {
-                &[("↑↓", "select"), ("x", "kill"), ("q", "quit")]
-            } else {
-                &[("↑↓", "select"), ("r", "replay"), ("q", "quit")]
+            let hints: &[(&str, &str)] = match (self.drill.is_some(), self.source.live()) {
+                (true, true) => &[
+                    ("↑↓", "select"),
+                    ("x", "kill pid"),
+                    ("esc", "back"),
+                    ("q", "quit"),
+                ],
+                (true, false) => &[
+                    ("↑↓", "select"),
+                    ("esc", "back"),
+                    ("r", "replay"),
+                    ("q", "quit"),
+                ],
+                (false, true) => &[
+                    ("↑↓", "select"),
+                    ("↵", "inspect"),
+                    ("x", "kill"),
+                    ("q", "quit"),
+                ],
+                (false, false) => &[
+                    ("↑↓", "select"),
+                    ("↵", "inspect"),
+                    ("r", "replay"),
+                    ("q", "quit"),
+                ],
             };
             for (keys, label) in hints {
                 x = Self::put_bold(c, x, area.y, keys, WHITE);
@@ -1215,8 +1478,14 @@ impl Dashboard {
         self.draw_stack(&mut c, stack);
         if panels.columns >= 110 {
             let halves = split(panels, Direction::Columns, &[-16, -9], 3);
-            self.draw_apps(&mut c, halves[0], time, shown, now);
+            if self.drill.is_some() {
+                self.draw_processes(&mut c, halves[0], time);
+            } else {
+                self.draw_apps(&mut c, halves[0], time, shown, now);
+            }
             self.draw_total(&mut c, halves[1], time, now);
+        } else if self.drill.is_some() {
+            self.draw_processes(&mut c, panels, time);
         } else {
             self.draw_apps(&mut c, panels, time, shown, now);
         }
@@ -1232,8 +1501,15 @@ impl Dashboard {
             }
             return Action::Redraw;
         }
+        if self.drill.is_some() {
+            return self.drill_key(key);
+        }
         match key {
             Key::Char('q') | Key::Escape => return Action::Quit,
+            Key::Enter => {
+                self.enter_drill();
+                return Action::Redraw;
+            }
             Key::Char('x') => {
                 self.ask_kill();
                 return Action::Redraw;
@@ -1262,6 +1538,77 @@ impl Dashboard {
             .name
             .clone();
         Action::Redraw
+    }
+
+    fn drill_key(&mut self, key: Key) -> Action {
+        match key {
+            Key::Char('q') => return Action::Quit,
+            Key::Escape | Key::Backspace | Key::Left => {
+                self.drill = None;
+                self.source.inspect(None);
+                return Action::Redraw;
+            }
+            Key::Char('x') => {
+                self.ask_kill_process();
+                return Action::Redraw;
+            }
+            Key::Char('r') if !self.source.live() => {
+                self.replay();
+                return Action::Redraw;
+            }
+            _ => {}
+        }
+        let step: i64 = match key {
+            Key::Up | Key::Char('k') => -1,
+            Key::Down | Key::Char('j') => 1,
+            _ => 0,
+        };
+        if step == 0 {
+            return Action::None;
+        }
+        let Some(drill) = self.drill.as_mut() else {
+            return Action::None;
+        };
+        if drill.processes.is_empty() {
+            return Action::None;
+        }
+        let count = drill.processes.len() as i64;
+        let at = drill
+            .selected
+            .and_then(|pid| drill.processes.iter().position(|p| p.pid == pid))
+            .map_or(0, |at| at as i64);
+        let next = (at + step + count).rem_euclid(count) as usize;
+        drill.selected = Some(drill.processes[next].pid);
+        Action::Redraw
+    }
+
+    fn enter_drill(&mut self) {
+        let Some(app) = self
+            .order
+            .iter()
+            .find(|app| app.name == self.selected)
+            .cloned()
+        else {
+            return;
+        };
+        if app.group {
+            self.say(
+                format!(
+                    "{} is a group: pick one app to inspect its processes",
+                    app.name
+                ),
+                MUTED,
+            );
+            return;
+        }
+        self.source.inspect(Some(&app.name));
+        self.drill = Some(Drill {
+            app: app.name,
+            color: app.color,
+            selected: None,
+            scroll: 0,
+            processes: Vec::new(),
+        });
     }
 
     fn say(&mut self, text: impl Into<String>, color: Color) {
@@ -1315,6 +1662,43 @@ impl Dashboard {
             name: app.name,
             pids,
             signal,
+            pid_only: None,
+        });
+    }
+
+    /// Asks to signal the single process selected in the drill-down view.
+    fn ask_kill_process(&mut self) {
+        if !self.source.live() {
+            self.say("kill works on this machine's apps, not in --demo", MUTED);
+            return;
+        }
+        let Some(drill) = self.drill.as_ref() else {
+            return;
+        };
+        let Some(pid) = drill.selected else {
+            return;
+        };
+        let me = std::process::id();
+        if pid <= 1 || pid == me {
+            self.say(format!("won't kill pid {pid}"), MUTED);
+            return;
+        }
+        let label = drill
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| format!("pid {pid} ({})", p.label))
+            .unwrap_or_else(|| format!("pid {pid}"));
+        let signal = if self.terminated_pids.contains(&pid) {
+            Signal::Kill
+        } else {
+            Signal::Term
+        };
+        self.confirm = Some(Confirm {
+            name: label,
+            pids: vec![pid],
+            signal,
+            pid_only: Some(pid),
         });
     }
 
@@ -1332,10 +1716,17 @@ impl Dashboard {
         let name = confirm.name;
         let signal = confirm.signal;
         if sent > 0 {
-            match signal {
-                Signal::Term => self.terminated.insert(name.clone()),
-                Signal::Kill => self.terminated.remove(&name),
-            };
+            if let Some(pid) = confirm.pid_only {
+                match signal {
+                    Signal::Term => self.terminated_pids.insert(pid),
+                    Signal::Kill => self.terminated_pids.remove(&pid),
+                };
+            } else {
+                match signal {
+                    Signal::Term => self.terminated.insert(name.clone()),
+                    Signal::Kill => self.terminated.remove(&name),
+                };
+            }
             let started = self.started.max(0.0);
             self.events.push(LogEvent {
                 wall: self.started_wall + (self.last_now - started) as i64,
@@ -1693,6 +2084,19 @@ mod tests {
         fn pids(&self, name: &str) -> &[u32] {
             self.1.get(name).map_or(&[], Vec::as_slice)
         }
+        fn processes(&self, name: &str, _time: f64) -> Vec<ProcessInfo> {
+            self.pids(name)
+                .iter()
+                .enumerate()
+                .map(|(i, &pid)| ProcessInfo {
+                    pid,
+                    label: format!("{name} helper {}", i + 1),
+                    detail: format!("/usr/bin/{name} --worker={}", i + 1),
+                    memory: 1.0 / (i as f64 + 1.0),
+                    cpu: Some(12.0),
+                })
+                .collect()
+        }
     }
 
     type Sent = Rc<std::cell::RefCell<Vec<(u32, Signal)>>>;
@@ -1855,5 +2259,82 @@ mod tests {
             !header.contains("new") && header.trim_end().ends_with("● NOMINAL"),
             "{header}"
         );
+    }
+
+    #[test]
+    fn enter_shows_subprocesses_and_esc_returns_to_apps() {
+        let mut app = TestApp::new(Box::new(Scenario::new()), 130, 40);
+        app.run(6500.0);
+        // Google Chrome is the top app during the spike.
+        app.press(Key::Enter);
+        let screen = screen_of(&app);
+        assert!(screen.contains("GOOGLE CHROME · 24 PROCESSES"), "{screen}");
+        assert!(screen.contains("Tab (Renderer)"), "{screen}");
+        assert!(screen.contains("GPU"), "{screen}");
+        assert!(screen.contains("INSPECT"), "{screen}");
+        assert!(screen.contains("CMD"), "{screen}");
+        assert!(footer(&app).contains("esc back"), "{}", footer(&app));
+
+        // Moving down updates the inspected process.
+        app.press(Key::Down);
+        let moved = screen_of(&app);
+        assert!(moved.contains("--type=gpu-process"), "{moved}");
+
+        // Esc returns to the main apps list instead of quitting.
+        assert!(matches!(app.dashboard.key(Key::Escape), Action::Redraw));
+        app.draw();
+        let back = screen_of(&app);
+        assert!(back.contains("APPS BY MEMORY"), "{back}");
+        assert!(footer(&app).contains("↵ inspect"), "{}", footer(&app));
+    }
+
+    #[test]
+    fn enter_refuses_groups() {
+        let (mut app, _) = killable();
+        // Move down to `system` (group).
+        app.press(Key::Down);
+        app.press(Key::Down);
+        app.press(Key::Enter);
+        assert!(
+            footer(&app).contains("system is a group"),
+            "{}",
+            footer(&app)
+        );
+        assert!(screen_of(&app).contains("APPS BY MEMORY"));
+    }
+
+    #[test]
+    fn kill_inside_drill_down_signals_only_the_selected_process() {
+        let (mut app, sent) = killable();
+        app.press(Key::Enter);
+        // Spotify has pids 40, 41, and ram's own; pid 40 is largest/selected first.
+        app.press(Key::Char('x'));
+        assert!(
+            footer(&app).contains("kill pid 40 (Spotify helper 1)?  SIGTERM to 1 process"),
+            "{}",
+            footer(&app)
+        );
+        app.press(Key::Char('y'));
+        assert_eq!(*sent.borrow(), [(40, Signal::Term)]);
+
+        // Killing the same pid again escalates to SIGKILL.
+        app.press(Key::Char('x'));
+        assert!(
+            footer(&app).contains("force kill pid 40"),
+            "{}",
+            footer(&app)
+        );
+        app.press(Key::Char('y'));
+        assert_eq!(sent.borrow()[1..], [(40, Signal::Kill)]);
+    }
+
+    #[test]
+    fn wide_short_terminal_does_not_panic_in_chart() {
+        for rows in 10..=26 {
+            let mut app = TestApp::new(Box::new(Scenario::new()), 130, rows);
+            app.run(1000.0);
+            app.press(Key::Enter);
+            app.draw();
+        }
     }
 }

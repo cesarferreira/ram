@@ -23,7 +23,7 @@ const FPS: u64 = 30;
     about = "See which app is eating your memory, as it happens",
     long_about = "See which app is eating your memory, as it happens.\n\n\
                   Shows this machine's memory, sampled every second.",
-    after_help = "Keys: ↑/↓ or k/j select an app, x kills it (asks first; SIGTERM, then SIGKILL),\n      r replays the demo, q or Esc quits."
+    after_help = "Keys: ↑/↓ or k/j select, Enter inspects an app's processes, Esc goes back or quits,\n      x kills the selected app or process (asks first; SIGTERM, then SIGKILL),\n      r replays the demo, q quits."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -96,6 +96,9 @@ fn run(mut dashboard: Dashboard) -> Result<()> {
                     }
                     KeyCode::Up => Key::Up,
                     KeyCode::Down => Key::Down,
+                    KeyCode::Enter => Key::Enter,
+                    KeyCode::Backspace => Key::Backspace,
+                    KeyCode::Left => Key::Left,
                     KeyCode::Esc => Key::Escape,
                     KeyCode::Char(character) => Key::Char(character),
                     _ => continue,

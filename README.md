@@ -70,7 +70,7 @@ Docker Desktop            1.98 GB    12%   14%   ·..˙˙·····.     ·
 Cursor                    1.87 GB    11%   22%   ..·˙˙·.....     ·
 ```
 
-The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. **CPU** is how hard the app is working, in percent of one core like `top`, so a busy app can go past 100%. The column is dropped when the panel is too narrow for it. Long app names use some of the space reserved for memory bars when the panel is wide enough. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
+The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. **CPU** is how hard the app is working, in percent of one core like `top`, so a busy app can go past 100%. The column is dropped when the panel is too narrow for it. Long app names use some of the space reserved for memory bars when the panel is wide enough. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. Press `Enter` on an app to inspect its individual subprocesses—including browser sites/tabs and helper processes (GPU, Network, Extensions, etc.)—with each PID's memory, share, CPU, and command line; press `Esc` to go back. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
 
 To watch the scripted scenario from the GIF, run `ram --demo`.
 
@@ -82,9 +82,10 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 | Replay the demo scenario | `ram --demo` |
 | Update to the latest release | `ram update` |
 | Inspect another app | `↑` / `↓` |
-| Kill the selected app | `x`, then `y` to confirm. It sends SIGTERM; pressing `x` again while the app is still listed sends SIGKILL |
+| Inspect an app's subprocesses | `Enter` (`Esc` or `Backspace` goes back) |
+| Kill the selected app or process | `x`, then `y` to confirm. It sends SIGTERM; pressing `x` again while it is still listed sends SIGKILL |
 | Replay the demo from the start | `r` (in `--demo`) |
-| Quit | `q` or `Esc` |
+| Quit | `q` (or `Esc` from the main view) |
 | Run from source | `make dev` / `make demo` |
 | Build the release binary | `make build-release` |
 | Install or remove the binary | `make install` / `cargo uninstall ram-cli` |
