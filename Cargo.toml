@@ -1,6 +1,6 @@
 [package]
 name = "ram-cli"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 description = "See which app is eating your memory, as it happens"

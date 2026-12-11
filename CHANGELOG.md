@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-11
+
+### 🚀 Features
+
+- Make install use the release recipe
+- Inspect app subprocesses on Enter ([#9](https://github.com/cesarferreira/ram/issues/9))
 ## [0.4.2] - 2026-12-10
 
 ### 🚀 Features
