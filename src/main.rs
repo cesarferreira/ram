@@ -97,6 +97,7 @@ fn run(mut dashboard: Dashboard) -> Result<()> {
                     KeyCode::Up => Key::Up,
                     KeyCode::Down => Key::Down,
                     KeyCode::Enter => Key::Enter,
+                    KeyCode::Right => Key::Right,
                     KeyCode::Backspace => Key::Backspace,
                     KeyCode::Left => Key::Left,
                     KeyCode::Esc => Key::Escape,

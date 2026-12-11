@@ -215,6 +215,7 @@ pub enum Key {
     Up,
     Down,
     Enter,
+    Right,
     Backspace,
     Left,
     Char(char),
@@ -1506,7 +1507,7 @@ impl Dashboard {
         }
         match key {
             Key::Char('q') | Key::Escape => return Action::Quit,
-            Key::Enter => {
+            Key::Enter | Key::Right => {
                 self.enter_drill();
                 return Action::Redraw;
             }
@@ -2286,6 +2287,12 @@ mod tests {
         let back = screen_of(&app);
         assert!(back.contains("APPS BY MEMORY"), "{back}");
         assert!(footer(&app).contains("↵ inspect"), "{}", footer(&app));
+
+        // Right arrow also opens the drill-down, and Left arrow returns.
+        app.press(Key::Right);
+        assert!(screen_of(&app).contains("GOOGLE CHROME · 24 PROCESSES"));
+        app.press(Key::Left);
+        assert!(screen_of(&app).contains("APPS BY MEMORY"));
     }
 
     #[test]
