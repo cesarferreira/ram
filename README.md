@@ -70,7 +70,9 @@ Docker Desktop            1.98 GB    12%   14%   ·..˙˙·····.     ·
 Cursor                    1.87 GB    11%   22%   ..·˙˙·.....     ·
 ```
 
-The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. **CPU** is how hard the app is working, in percent of one core like `top`, so a busy app can go past 100%. The column is dropped when the panel is too narrow for it. Long app names use some of the space reserved for memory bars when the panel is wide enough. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. Press `Enter` on an app to inspect its individual subprocesses—including browser sites/tabs and helper processes (GPU, Network, Extensions, etc.)—with each PID's memory, share, CPU, and command line; press `Esc` to go back. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
+The top row is the app holding the most memory. `▲ +2.3` means it grew by 2.3 GB in the last 4 seconds. **CPU** is how hard the app is working, in percent of one core like `top`, so a busy app can go past 100%. The column is dropped when the panel is too narrow for it. Long app names use some of the space reserved for memory bars when the panel is wide enough. Press `↓` to select another app; the panel under the list shows how many processes it runs and how much its largest process holds. Press `Enter` on an app to see each process's PID, memory, share, CPU, and command line. Press `Esc` to go back. The status in the top right turns from `NOMINAL` to `HIGH` at 85% of memory and to `CRIT` at 95%.
+
+When you inspect Ardia and the `ardia` CLI is on your `PATH`, renderer rows show the tab titles Ardia reports. When several tabs share a PID, the row shows their count, the inspector lists their titles, and the memory figure covers the shared process. For Chrome and Firefox, match the PID in `ram` with Chrome's Task Manager (**Process ID** column) or Firefox's `about:processes` page.
 
 To watch the scripted scenario from the GIF, run `ram --demo`.
 

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### 🚀 Features
+
+- Show Ardia tab titles in process details when the Ardia CLI is available.
+
 ## [0.5.0] - 2026-12-11
 
 ### 🚀 Features

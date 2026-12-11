@@ -41,6 +41,8 @@ pub struct ProcessInfo {
     pub label: String,
     /// Full command line or detail shown in the inspector footer.
     pub detail: String,
+    /// Browser tab titles associated with this process, when the browser exposes them.
+    pub tabs: Vec<String>,
     /// Memory held, in GB.
     pub memory: f64,
     /// CPU use in percent of one core, or None when unknown.
@@ -82,7 +84,7 @@ pub trait Source {
     fn processes(&self, _name: &str, _time: f64) -> Vec<ProcessInfo> {
         Vec::new()
     }
-    /// Tells a live source which app is currently being inspected so it can resolve command lines.
+    /// Tells a live source which app is currently being inspected so it can look up process details.
     fn inspect(&mut self, _name: Option<&str>) {}
     /// Called every frame: a live source samples here.
     fn tick(&mut self, _time: f64) {}

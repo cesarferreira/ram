@@ -23,7 +23,7 @@ const FPS: u64 = 30;
     about = "See which app is eating your memory, as it happens",
     long_about = "See which app is eating your memory, as it happens.\n\n\
                   Shows this machine's memory, sampled every second.",
-    after_help = "Keys: ↑/↓ or k/j select, Enter inspects an app's processes, Esc goes back or quits,\n      x kills the selected app or process (asks first; SIGTERM, then SIGKILL),\n      r replays the demo, q quits."
+    after_help = "Keys: ↑/↓ or k/j select, Enter inspects an app's processes, Esc goes back or quits,\n      x kills the selected app or process (asks first; SIGTERM, then SIGKILL),\n      r replays the demo, q quits.\n\nArdia tab titles appear in the inspector when the ardia CLI is on PATH."
 )]
 struct Cli {
     #[command(subcommand)]

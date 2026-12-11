@@ -1159,9 +1159,14 @@ impl Dashboard {
         let x = Self::put(c, area.x, fy + 1, "INSPECT", MUTED, BG);
         let pid_text = format!("pid {}", proc.pid);
         let pid_x_end = Self::put(c, x + 3, fy + 1, &pid_text, FG, BG);
+        let show_tabs = footer >= 5 && !proc.tabs.is_empty();
+        let label = if show_tabs {
+            "Tab (Renderer)"
+        } else {
+            &proc.label
+        };
         let summary = format!(
-            "{} · {} · {share}% of {}",
-            proc.label,
+            "{label} · {} · {share}% of {}",
             mem_label(proc.memory),
             drill.app
         );
@@ -1179,8 +1184,20 @@ impl Dashboard {
         if footer < 5 {
             return;
         }
-        Self::put(c, area.x, fy + 3, "CMD", MUTED, BG);
         let cmd_room = (area.columns - 10).max(1);
+        if show_tabs {
+            let heading = if proc.tabs.len() == 1 { "TAB" } else { "TABS" };
+            Self::put(c, area.x, fy + 2, heading, MUTED, BG);
+            Self::put(
+                c,
+                area.x + 10,
+                fy + 2,
+                &truncate(&proc.tabs.join(" · "), cmd_room),
+                FG,
+                BG,
+            );
+        }
+        Self::put(c, area.x, fy + 3, "CMD", MUTED, BG);
         c.text(
             area.x + 10,
             fy + 3,
@@ -2093,6 +2110,7 @@ mod tests {
                     pid,
                     label: format!("{name} helper {}", i + 1),
                     detail: format!("/usr/bin/{name} --worker={}", i + 1),
+                    tabs: Vec::new(),
                     memory: 1.0 / (i as f64 + 1.0),
                     cpu: Some(12.0),
                 })

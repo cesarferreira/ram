@@ -16,6 +16,7 @@ use std::thread;
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const EVERY: f64 = 1.0;
 const KEEP: f64 = 30.0;
+const TAB_REFRESH: f64 = 5.0;
 // The longest process name Linux keeps in `comm`; longer names are cut to this many bytes.
 const COMM: usize = 15;
 
@@ -801,6 +802,44 @@ pub fn describe_process(app_name: &str, comm: &str, args: Option<&str>) -> (Stri
     (comm_base.to_string(), detail)
 }
 
+type TabTitles = HashMap<u32, Vec<String>>;
+
+fn parse_ardia_tabs(stdout: &[u8]) -> TabTitles {
+    let Ok(tabs) = serde_json::from_slice::<Vec<serde_json::Value>>(stdout) else {
+        return HashMap::new();
+    };
+    let mut by_pid = TabTitles::new();
+    for tab in tabs {
+        let Some(pid) = tab["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 0)
+        else {
+            continue;
+        };
+        for field in ["customTitle", "title"] {
+            if let Some(title) = tab[field].as_str() {
+                let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !title.is_empty() {
+                    by_pid.entry(pid).or_default().push(title);
+                    break;
+                }
+            }
+        }
+    }
+    by_pid
+}
+
+fn ardia_tab_titles() -> TabTitles {
+    std::process::Command::new("ardia")
+        .args(["tabs", "--usage", "--json", "--flat"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|result| result.status.success())
+        .map_or_else(HashMap::new, |result| parse_ardia_tabs(&result.stdout))
+}
+
 /// Sends `signal` to process `pid`.
 pub fn send_signal(pid: u32, signal: Signal) -> io::Result<()> {
     let number = match signal {
@@ -843,6 +882,9 @@ pub struct Live {
     // Cached command lines for PIDs of the currently inspected app.
     cmdlines: HashMap<u32, String>,
     inspected: Option<String>,
+    ardia_tabs: TabTitles,
+    ardia_request: Option<Receiver<TabTitles>>,
+    last_tab_request: Option<f64>,
     // The CPU time each process had used at the latest sample, and when that was.
     cpu: HashMap<u32, f64>,
     cpu_at: Option<f64>,
@@ -874,6 +916,9 @@ impl Live {
             proc_cpu: HashMap::new(),
             cmdlines: HashMap::new(),
             inspected: None,
+            ardia_tabs: HashMap::new(),
+            ardia_request: None,
+            last_tab_request: None,
             cpu: HashMap::new(),
             cpu_at: None,
             sender,
@@ -906,6 +951,37 @@ impl Live {
             .collect();
         if !missing.is_empty() {
             self.cmdlines.extend(system::cmdlines(&missing));
+        }
+    }
+
+    fn refresh_tab_titles(&mut self, time: f64) {
+        let inspecting_ardia = self
+            .inspected
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Ardia"));
+        if let Some(request) = &self.ardia_request {
+            let titles = match request.try_recv() {
+                Ok(titles) => titles,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => HashMap::new(),
+            };
+            self.ardia_request = None;
+            if inspecting_ardia {
+                self.ardia_tabs = titles;
+            }
+        }
+        if inspecting_ardia
+            && self
+                .last_tab_request
+                .is_none_or(|last| time - last >= TAB_REFRESH)
+        {
+            let (sender, receiver) = mpsc::channel();
+            self.ardia_request = Some(receiver);
+            self.last_tab_request = Some(time);
+            // Ardia measures CPU for this query, which can take a few seconds.
+            thread::spawn(move || {
+                let _ = sender.send(ardia_tab_titles());
+            });
         }
     }
 
@@ -969,6 +1045,7 @@ impl Live {
             })
             .collect();
         self.cmdlines.retain(|pid, _| self.cpu.contains_key(pid));
+        self.ardia_tabs.retain(|pid, _| self.cpu.contains_key(pid));
         self.refresh_cmdlines();
     }
 
@@ -1042,10 +1119,21 @@ impl Source for Live {
             .map(|item| {
                 let args = self.cmdlines.get(&item.pid).map(String::as_str);
                 let (label, detail) = describe_process(name, &item.comm, args);
+                let tabs = if name.eq_ignore_ascii_case("Ardia") {
+                    self.ardia_tabs.get(&item.pid).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let label = match tabs.as_slice() {
+                    [] => label,
+                    [title] => title.clone(),
+                    [title, ..] => format!("{} tabs · {title}", tabs.len()),
+                };
                 ProcessInfo {
                     pid: item.pid,
                     label,
                     detail,
+                    tabs,
                     memory: item.bytes / GB,
                     cpu: self.proc_cpu.get(&item.pid).copied(),
                 }
@@ -1056,9 +1144,14 @@ impl Source for Live {
     }
     fn inspect(&mut self, name: Option<&str>) {
         self.inspected = name.map(str::to_string);
+        if !name.is_some_and(|name| name.eq_ignore_ascii_case("Ardia")) {
+            self.ardia_tabs.clear();
+            self.last_tab_request = None;
+        }
         self.refresh_cmdlines();
     }
     fn tick(&mut self, time: f64) {
+        self.refresh_tab_titles(time);
         while let Ok(reading) = self.receiver.try_recv() {
             self.busy = false;
             if let Some((at, used, apps)) = reading {
@@ -1083,6 +1176,24 @@ impl Source for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ardia_titles_keep_shared_tabs_and_skip_unattributed_rows() {
+        let tabs = parse_ardia_tabs(
+            br#"[
+                {"pid": 123, "title": "First\npage"},
+                {"pid": 123, "title": "Second page", "customTitle": " My tab "},
+                {"pid": 456, "title": "Third page", "customTitle": " "},
+                {"pid": null, "title": "Sleeping"},
+                {"pid": 0, "title": "No process"},
+                {"pid": 789, "title": ""}
+            ]"#,
+        );
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[&123], ["First page", "My tab"]);
+        assert_eq!(tabs[&456], ["Third page"]);
+        assert!(parse_ardia_tabs(b"unavailable").is_empty());
+    }
 
     fn holding(apps: &Holdings, name: &str) -> Option<Holding> {
         apps.iter()

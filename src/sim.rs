@@ -353,6 +353,7 @@ impl Source for Scenario {
                 pid: base_pid + i as u32,
                 label,
                 detail,
+                tabs: Vec::new(),
                 memory: mem,
                 cpu: total_cpu.map(|c| c * share),
             });
