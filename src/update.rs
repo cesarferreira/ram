@@ -150,9 +150,9 @@ pub fn spawn_check() -> Option<Receiver<String>> {
 pub enum Install {
     /// `cargo install ram-cli`, from crates.io.
     Crates,
-    /// `cargo install --path` (or `make install-release`) from a checkout.
+    /// `cargo install --path` (or `make install`) from a checkout.
     Source(PathBuf),
-    /// A release binary from GitHub, or `make install`: replaced in place.
+    /// A release binary from GitHub or a legacy untracked install: replaced in place.
     Binary(PathBuf),
 }
 
@@ -227,7 +227,7 @@ pub fn run() -> Result<()> {
                 "ram was built from the checkout in {}. To update it, run:",
                 dir.display()
             );
-            println!("  cd {} && git pull && make install-release", dir.display());
+            println!("  cd {} && git pull && make install", dir.display());
         }
         Install::Binary(path) => {
             replace_binary(&path, &latest)?;

@@ -42,11 +42,11 @@ cd ram
 make install
 ```
 
-`make install` builds a release binary and copies it to `~/.local/bin/ram`. To install it somewhere else, set `PREFIX`, for example `sudo make install PREFIX=/usr/local`. `make install-release` installs it with `cargo install` instead, into `~/.cargo/bin`.
+`make install` installs and registers the release binary with Cargo. Cargo defaults to `~/.cargo/bin`. Remove it with `cargo uninstall ram-cli`. `make uninstall` is available for binaries installed by the older Makefile into `~/.local/bin` or a custom `PREFIX`.
 
 ### Updating
 
-When a newer release is out, the header says so: `new version 0.4.0 · run ram update`. `ram update` upgrades ram the way it was installed: with `cargo install ram-cli` if it came from crates.io, by replacing the binary with the new release if it came from a release download or `make install`, and by printing the steps if it was built from a checkout with `cargo install --path`.
+When a newer release is out, the header says so: `new version 0.4.0 · run ram update`. `ram update` upgrades ram the way it was installed: with `cargo install ram-cli` if it came from crates.io, by replacing the binary with the new release if it came from a release download, and by printing the steps if it was built from a checkout with `make install` or `cargo install --path`.
 
 The check runs in the background with `curl` and caches the answer in `~/.cache/ram`. Once it knows about a newer release, it doesn't ask GitHub again until you update; while you're up to date, it asks at most once a day. Set `RAM_NO_UPDATE_CHECK=1` to turn it off.
 
@@ -87,7 +87,7 @@ To watch the scripted scenario from the GIF, run `ram --demo`.
 | Quit | `q` or `Esc` |
 | Run from source | `make dev` / `make demo` |
 | Build the release binary | `make build-release` |
-| Install or remove the binary | `make install` / `make uninstall` |
+| Install or remove the binary | `make install` / `cargo uninstall ram-cli` |
 | Run the tests | `make test` |
 | Record `assets/ram.gif` again | `make gif` |
 | Publish to crates.io and tag a release with binaries | `make patch` / `make minor` / `make major` (needs `cargo-release`, `git-cliff` and `cargo login`) |

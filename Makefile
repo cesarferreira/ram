@@ -1,10 +1,10 @@
 .DEFAULT_GOAL := help
-.PHONY: help dev demo build build-release run install install-release uninstall test ci check fmt lint gif release patch minor major clean
+.PHONY: help dev demo build build-release run install uninstall test ci check fmt lint gif release patch minor major clean
 
 # Cargo's output directory: ./target unless CARGO_TARGET_DIR moves it.
 CARGO_TARGET_DIR ?= target
 BIN := $(abspath $(CARGO_TARGET_DIR))/release/ram
-# Where `make install` puts the binary: ~/.local/bin unless PREFIX says otherwise.
+# Prefix for uninstalling binaries installed by older versions of this Makefile.
 PREFIX ?= $(HOME)/.local
 BINDIR := $(PREFIX)/bin
 # The fonts `make gif` draws with: any monospace TTF files.
@@ -31,15 +31,10 @@ build-release: ## Build the release binary
 run: build-release ## Show this machine's memory with the release binary
 	$(BIN)
 
-install: build-release ## Install the binary to ~/.local/bin (or PREFIX=/usr/local)
-	install -d $(BINDIR)
-	install -m 755 $(BIN) $(BINDIR)/ram
-	@echo "installed $(BINDIR)/ram"
-
-install-release: ## Install the release binary with cargo install, to ~/.cargo/bin
+install: ## Install the release binary with cargo install, to ~/.cargo/bin
 	CARGO_INCREMENTAL=0 cargo install --path . --locked --force
 
-uninstall: ## Remove the installed binary
+uninstall: ## Remove a legacy install from PREFIX/bin
 	rm -f $(BINDIR)/ram
 
 test: ## Run the tests (needs cargo-nextest)
