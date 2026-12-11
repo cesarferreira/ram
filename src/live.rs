@@ -5,7 +5,7 @@
 // what each app holds from `ps`: ps runs setuid root there, so it can see the memory of root-owned
 // processes such as WindowServer, which an unprivileged process can't read directly.
 
-use crate::source::{AppInfo, OTHER, PALETTE, SYSTEM, Signal, Source, Trend};
+use crate::source::{AppInfo, OTHER, PALETTE, ProcessInfo, SYSTEM, Signal, Source, Trend};
 use anyhow::{Context, Result};
 use ratatui::style::Color;
 use std::collections::HashMap;
@@ -29,6 +29,10 @@ pub struct Holding {
     pub pids: Vec<u32>,
     /// The CPU time each of those processes has used so far, in seconds, in the same order.
     pub cpu: Vec<f64>,
+    /// Resident bytes each process holds, in the same order as `pids`.
+    pub mem: Vec<f64>,
+    /// The `comm` / executable path for each process, in the same order as `pids`.
+    pub comms: Vec<String>,
 }
 
 /// Apps by name, in the order their first process was seen.
@@ -43,7 +47,7 @@ struct Tally {
 
 impl Tally {
     /// Counts process `pid` toward `name`; processes holding nothing are left out.
-    fn add(&mut self, name: String, pid: u32, bytes: f64, cpu: f64) {
+    fn add(&mut self, name: String, pid: u32, bytes: f64, cpu: f64, comm: String) {
         if bytes <= 0.0 {
             return;
         }
@@ -58,6 +62,8 @@ impl Tally {
         app.largest = app.largest.max(bytes);
         app.pids.push(pid);
         app.cpu.push(cpu);
+        app.mem.push(bytes);
+        app.comms.push(comm);
     }
 }
 
@@ -107,7 +113,13 @@ pub fn parse_ps(output: &str) -> Holdings {
         if command.is_empty() {
             continue;
         }
-        tally.add(app_of(command), pid as u32, kb as f64 * 1024.0, cpu);
+        tally.add(
+            app_of(command),
+            pid as u32,
+            kb as f64 * 1024.0,
+            cpu,
+            command.to_string(),
+        );
     }
     tally.apps
 }
@@ -338,20 +350,39 @@ mod system {
                 .ok()
                 .and_then(|stat| cpu_seconds(&stat, tick))
                 .unwrap_or(0.0);
-            processes.push((name, pid, pages * page, cpu, crash_dir));
+            processes.push((name, pid, pages * page, cpu, comm.to_owned(), crash_dir));
         }
 
         // A crash helper may be listed before Firefox, and other Gecko apps also ship one.
         let mut tally = Tally::default();
-        for (name, pid, bytes, cpu, crash_dir) in processes {
+        for (name, pid, bytes, cpu, comm, crash_dir) in processes {
             let name = if crash_dir.is_some_and(|dir| firefox_dirs.contains(&dir)) {
                 FIREFOX.to_owned()
             } else {
                 name
             };
-            tally.add(name, pid, bytes, cpu);
+            tally.add(name, pid, bytes, cpu, comm);
         }
         Ok(tally.apps)
+    }
+
+    /// Full command lines for `pids`, from `/proc/<pid>/cmdline`.
+    pub fn cmdlines(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+        let mut map = std::collections::HashMap::new();
+        for &pid in pids {
+            let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let parts: Vec<String> = bytes
+                .split(|&b| b == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect();
+            if !parts.is_empty() {
+                map.insert(pid, parts.join(" "));
+            }
+        }
+        map
     }
 
     /// Bytes in use now.
@@ -446,6 +477,25 @@ mod system {
         }
         Ok(bytes as f64)
     }
+
+    /// Full command lines for `pids`, from `ps -ww -p <pids> -o pid=,args=`.
+    pub fn cmdlines(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+        if pids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let list: String = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let Ok(output) = Command::new("ps")
+            .args(["-ww", "-p", &list, "-o", "pid=,args="])
+            .output()
+        else {
+            return std::collections::HashMap::new();
+        };
+        super::parse_ps_args(&String::from_utf8_lossy(&output.stdout))
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -464,6 +514,291 @@ mod system {
     pub fn total() -> Result<f64> {
         bail!("ram reads memory on macOS and Linux only")
     }
+
+    pub fn cmdlines(_pids: &[u32]) -> std::collections::HashMap<u32, String> {
+        std::collections::HashMap::new()
+    }
+}
+
+/// Parses `ps -ww -p ... -o pid=,args=` lines into a map of pid → full command line.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_ps_args(output: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        let Some((pid, rest)) = number_then_rest(line) else {
+            continue;
+        };
+        if !rest.is_empty() {
+            map.insert(pid as u32, rest.to_string());
+        }
+    }
+    map
+}
+
+fn is_browser(app_name: &str) -> bool {
+    let lower = app_name.to_ascii_lowercase();
+    [
+        "chrome",
+        "chromium",
+        "ardia",
+        "brave",
+        "arc",
+        "edge",
+        "vivaldi",
+        "opera",
+        "safari",
+        "firefox",
+        "zen",
+        "helium",
+        "orion",
+        "waterfox",
+        "librewolf",
+        "floorp",
+        "comet",
+        "dia",
+        "ladybird",
+    ]
+    .iter()
+    .any(|&needle| lower.contains(needle))
+}
+
+/// Returns the value of `--flag=<value>` in `args`, delimited by whitespace.
+fn flag_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
+    for token in args.split_whitespace() {
+        if let Some(value) = token.strip_prefix(flag)
+            && !value.is_empty()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn has_flag(args: &str, flag: &str) -> bool {
+    args.split_whitespace()
+        .any(|token| token == flag || token.starts_with(&format!("{flag}=")))
+}
+
+fn extract_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("file://"))
+        .unwrap_or(url);
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.");
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn prettify_utility_sub_type(sub: &str) -> String {
+    if sub.contains("NetworkService") {
+        return "Network".into();
+    }
+    if sub.contains("StorageService") {
+        return "Storage".into();
+    }
+    if sub.contains("AudioService") {
+        return "Audio".into();
+    }
+    if sub.contains("VideoCaptureService") {
+        return "Video Capture".into();
+    }
+    if sub.contains("DataDecoderService") {
+        return "Data Decoder".into();
+    }
+    if sub.contains("ProxyResolver") {
+        return "Proxy Resolver".into();
+    }
+    if sub.contains("Unzipper") {
+        return "Unzipper".into();
+    }
+    if sub.contains("CdmService") || sub.contains("MediaFoundation") {
+        return "Media / DRM".into();
+    }
+    if sub.contains("OnDeviceModel") || sub.contains("OptimizationGuide") {
+        return "On-Device AI".into();
+    }
+    let tail = sub.rsplit('.').next().unwrap_or(sub);
+    let short = tail.strip_suffix("Service").unwrap_or(tail);
+    let short = if short.is_empty() { tail } else { short };
+    format!("Utility ({short})")
+}
+
+/// Turns an app's process `comm` and optional full command line into `(short_label, detail)`.
+pub fn describe_process(app_name: &str, comm: &str, args: Option<&str>) -> (String, String) {
+    let args = args.map(str::trim).filter(|s| !s.is_empty());
+    let detail = args.unwrap_or(comm).to_string();
+    let comm_base = comm.rsplit('/').next().unwrap_or(comm).trim();
+    let browser = is_browser(app_name);
+
+    // 1. Firefox / Gecko site isolation or helper processes
+    if let Some(args_str) = args
+        && let Some(origin) =
+            flag_value(args_str, "webIsolated=").or_else(|| flag_value(args_str, "webCOOP+COEP="))
+        && let Some(host) = extract_host(origin)
+    {
+        return (host, detail);
+    }
+    if app_name.eq_ignore_ascii_case("firefox") {
+        let label = match comm_base {
+            "Isolated Web Co" => Some("Tab (Web Content)"),
+            "Web Content" => Some("Web Content"),
+            "WebExtensions" => Some("Extensions"),
+            "RDD Process" => Some("Media Decoder"),
+            "Socket Process" => Some("Network"),
+            "Utility Process" => Some("Utility"),
+            "Privileged Cont" => Some("Privileged Content"),
+            "crashhelper" => Some("Crash Helper"),
+            "forkserver" => Some("Fork Server"),
+            "firefox" | "firefox-bin" | "firefox-esr"
+                if !args.is_some_and(|a| a.contains("-contentproc")) =>
+            {
+                Some("Browser (main)")
+            }
+            _ => None,
+        };
+        if let Some(label) = label {
+            return (label.to_string(), detail);
+        }
+    }
+
+    // 2. Chromium / Electron processes via `--type=...`
+    if let Some(args_str) = args
+        && let Some(kind) = flag_value(args_str, "--type=")
+    {
+        let label = match kind {
+            "gpu-process" => "GPU".to_string(),
+            "zygote" => "Zygote".to_string(),
+            "crashpad-handler" => "Crashpad".to_string(),
+            "ppapi" | "plugin" => "Plugin".to_string(),
+            "utility" => {
+                if let Some(sub) = flag_value(args_str, "--utility-sub-type=") {
+                    prettify_utility_sub_type(sub)
+                } else if let Some(svc) = flag_value(args_str, "--service-name=") {
+                    format!("Service ({svc})")
+                } else {
+                    "Utility".to_string()
+                }
+            }
+            "renderer" => {
+                if let Some(url) =
+                    flag_value(args_str, "--app-url=").or_else(|| flag_value(args_str, "--url="))
+                    && let Some(host) = extract_host(url)
+                {
+                    host
+                } else if has_flag(args_str, "--extension-process") {
+                    "Extension".to_string()
+                } else if has_flag(args_str, "--instant-process") {
+                    "New Tab".to_string()
+                } else if let Some(win) = flag_value(args_str, "--vscode-window-kind=") {
+                    format!("Window ({win})")
+                } else if browser {
+                    "Tab (Renderer)".to_string()
+                } else {
+                    "Renderer".to_string()
+                }
+            }
+            other => other.to_string(),
+        };
+        return (label, detail);
+    }
+
+    // 3. Electron / VS Code / Cursor Node workers
+    if let Some(args_str) = args
+        && (args_str.contains("--ms-enable-electron-run-as-node")
+            || args_str.contains("extensionHost")
+            || args_str.contains("tsserver")
+            || args_str.contains("ptyHost")
+            || args_str.contains("fileWatcher")
+            || args_str.contains("sharedProcess"))
+    {
+        for known in [
+            "extensionHost",
+            "tsserver",
+            "ptyHost",
+            "fileWatcher",
+            "sharedProcess",
+            "eslintServer",
+        ] {
+            if args_str.contains(known) {
+                return (known.to_string(), detail);
+            }
+        }
+        if let Some(script) = args_str.split_whitespace().skip(1).find(|tok| {
+            !tok.starts_with('-')
+                && (tok.ends_with(".js") || tok.ends_with(".mjs") || tok.ends_with(".cjs"))
+        }) {
+            let name = script.rsplit('/').next().unwrap_or(script);
+            return (name.to_string(), detail);
+        }
+    }
+
+    // 4. Crashpad handler
+    if comm_base.contains("crashpad")
+        || args.is_some_and(|a| a.contains("crashpad_handler") || a.contains("crashpad-handler"))
+    {
+        return ("Crashpad".to_string(), detail);
+    }
+
+    // 5. WebKit / Safari helpers
+    if comm_base.contains("WebKit.WebContent") {
+        return ("Tab (WebContent)".to_string(), detail);
+    }
+    if comm_base.contains("WebKit.GPU") {
+        return ("GPU".to_string(), detail);
+    }
+    if comm_base.contains("WebKit.Networking") {
+        return ("Network".to_string(), detail);
+    }
+
+    // 6. macOS `.app` helper suffix fallback (e.g. "Google Chrome Helper (Renderer)")
+    if let Some(pos) = comm_base.find("Helper (") {
+        let role = comm_base[pos + "Helper (".len()..].trim_end_matches(')');
+        let label = match role {
+            "Renderer" if browser => "Tab (Renderer)".to_string(),
+            other => other.to_string(),
+        };
+        return (label, detail);
+    }
+    if comm_base.ends_with(" Helper") {
+        return ("Helper".to_string(), detail);
+    }
+
+    // 7. Main browser process (no --type= and not a helper)
+    if browser && comm_base.eq_ignore_ascii_case(app_name) {
+        return ("Browser (main)".to_string(), detail);
+    }
+
+    // 8. General CLI / interpreter processes: show binary + first non-flag arg
+    if let Some(args_str) = args {
+        let mut tokens = args_str.split_whitespace();
+        let bin = tokens
+            .next()
+            .map(|t| t.rsplit('/').next().unwrap_or(t))
+            .unwrap_or(comm_base);
+        if let Some(arg) = tokens.find(|t| !t.starts_with('-')) {
+            let short_arg = if arg.contains('/') && !arg.contains("://") {
+                arg.rsplit('/').next().unwrap_or(arg)
+            } else {
+                arg
+            };
+            if !short_arg.is_empty() {
+                if bin.eq_ignore_ascii_case(app_name) {
+                    return (short_arg.to_string(), detail);
+                }
+                return (format!("{bin} {short_arg}"), detail);
+            }
+        }
+    }
+
+    (comm_base.to_string(), detail)
 }
 
 /// Sends `signal` to process `pid`.
@@ -484,6 +819,13 @@ pub fn send_signal(pid: u32, signal: Signal) -> io::Result<()> {
 
 type Reading = Option<(f64, f64, Holdings)>;
 
+#[derive(Clone, Debug)]
+struct RawProcess {
+    pid: u32,
+    bytes: f64,
+    comm: String,
+}
+
 pub struct Live {
     machine: String,
     total: f64,
@@ -494,6 +836,13 @@ pub struct Live {
     last: f64,
     // Each app's process IDs in the latest sample.
     pids: HashMap<String, Vec<u32>>,
+    // Each app's individual processes in the latest sample.
+    procs: HashMap<String, Vec<RawProcess>>,
+    // Per-PID CPU use since the sample before, in percent of one core.
+    proc_cpu: HashMap<u32, f64>,
+    // Cached command lines for PIDs of the currently inspected app.
+    cmdlines: HashMap<u32, String>,
+    inspected: Option<String>,
     // The CPU time each process had used at the latest sample, and when that was.
     cpu: HashMap<u32, f64>,
     cpu_at: Option<f64>,
@@ -521,6 +870,10 @@ impl Live {
             busy: false,
             last: 0.0,
             pids: HashMap::new(),
+            procs: HashMap::new(),
+            proc_cpu: HashMap::new(),
+            cmdlines: HashMap::new(),
+            inspected: None,
             cpu: HashMap::new(),
             cpu_at: None,
             sender,
@@ -539,10 +892,36 @@ impl Live {
         *self.colors.entry(name.to_string()).or_insert(next)
     }
 
+    fn refresh_cmdlines(&mut self) {
+        let Some(name) = self.inspected.as_deref() else {
+            return;
+        };
+        let Some(pids) = self.pids.get(name) else {
+            return;
+        };
+        let missing: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| !self.cmdlines.contains_key(pid))
+            .collect();
+        if !missing.is_empty() {
+            self.cmdlines.extend(system::cmdlines(&missing));
+        }
+    }
+
     fn record(&mut self, time: f64, used: f64, apps: &Holdings) {
         let (mut sample, listed, processes) = sample_of(time, used, apps);
         if let Some(before) = self.cpu_at.filter(|before| time > *before) {
-            sample.cpu = cpu_of(apps, &self.cpu, time - before);
+            let dt = (time - before).max(0.001);
+            sample.cpu = cpu_of(apps, &self.cpu, dt);
+            self.proc_cpu = apps
+                .iter()
+                .flat_map(|(_, held)| held.pids.iter().copied().zip(held.cpu.iter().copied()))
+                .filter_map(|(pid, now)| {
+                    let prev = self.cpu.get(&pid)?;
+                    Some((pid, (now - prev).max(0.0) / dt * 100.0))
+                })
+                .collect();
         }
         self.cpu = apps
             .iter()
@@ -573,6 +952,24 @@ impl Live {
             .iter()
             .map(|(name, held)| (name.clone(), held.pids.clone()))
             .collect();
+        self.procs = apps
+            .iter()
+            .map(|(name, held)| {
+                let items = held
+                    .pids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &pid)| RawProcess {
+                        pid,
+                        bytes: held.mem.get(i).copied().unwrap_or(0.0),
+                        comm: held.comms.get(i).cloned().unwrap_or_default(),
+                    })
+                    .collect();
+                (name.clone(), items)
+            })
+            .collect();
+        self.cmdlines.retain(|pid, _| self.cpu.contains_key(pid));
+        self.refresh_cmdlines();
     }
 
     /// A value at `time`, between the samples around it; the first or last outside them.
@@ -635,6 +1032,31 @@ impl Source for Live {
     fn cpu(&self, name: &str, time: f64) -> Option<f64> {
         self.samples.last()?.cpu.get(name)?;
         Some(self.at(time, |sample| sample.cpu.get(name).copied().unwrap_or(0.0)))
+    }
+    fn processes(&self, name: &str, _time: f64) -> Vec<ProcessInfo> {
+        let Some(items) = self.procs.get(name) else {
+            return Vec::new();
+        };
+        let mut list: Vec<ProcessInfo> = items
+            .iter()
+            .map(|item| {
+                let args = self.cmdlines.get(&item.pid).map(String::as_str);
+                let (label, detail) = describe_process(name, &item.comm, args);
+                ProcessInfo {
+                    pid: item.pid,
+                    label,
+                    detail,
+                    memory: item.bytes / GB,
+                    cpu: self.proc_cpu.get(&item.pid).copied(),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| b.memory.total_cmp(&a.memory).then(a.pid.cmp(&b.pid)));
+        list
+    }
+    fn inspect(&mut self, name: Option<&str>) {
+        self.inspected = name.map(str::to_string);
+        self.refresh_cmdlines();
     }
     fn tick(&mut self, time: f64) {
         while let Ok(reading) = self.receiver.try_recv() {
@@ -705,6 +1127,11 @@ mod tests {
                 largest: 2.0 * GB,
                 pids: vec![501, 502],
                 cpu: vec![62.5, 0.25],
+                mem: vec![1.0 * GB, 2.0 * GB],
+                comms: vec![
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+                    "/Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)".into(),
+                ],
             })
         );
         assert_eq!(holding(&apps, "node").map(|app| app.bytes), Some(0.5 * GB));
@@ -727,6 +1154,8 @@ mod tests {
             bytes: GB,
             processes: pids.len() as u32,
             largest: GB,
+            mem: vec![GB; pids.len()],
+            comms: vec![String::new(); pids.len()],
             pids,
             cpu,
         };
@@ -817,6 +1246,8 @@ mod tests {
                         largest: bytes,
                         pids: vec![index],
                         cpu: vec![0.0],
+                        mem: vec![bytes],
+                        comms: vec![format!("app{index}")],
                     },
                 )
             })
@@ -828,6 +1259,115 @@ mod tests {
         assert!((sample.values["system"] - (10.0 - 7.8)).abs() < 1e-9);
         // Shared pages can make the apps add up to more than is in use: system never goes negative.
         assert_eq!(sample_of(3.0, GB, &apps).0.values["system"], 0.0);
+    }
+
+    #[test]
+    fn process_descriptions_label_browser_electron_and_cli_subprocesses() {
+        assert_eq!(
+            describe_process(
+                "Google Chrome",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --flag")
+            )
+            .0,
+            "Browser (main)"
+        );
+        assert_eq!(
+            describe_process(
+                "Google Chrome",
+                "Google Chrome Helper (Renderer)",
+                Some("/opt/chrome/chrome --type=renderer --renderer-client-id=4")
+            )
+            .0,
+            "Tab (Renderer)"
+        );
+        assert_eq!(
+            describe_process(
+                "Ardia",
+                "Ardia Helper (Renderer)",
+                Some("/Applications/Ardia.app/Contents/MacOS/Ardia --type=renderer --app-url=https://www.github.com/cesarferreira/ram")
+            )
+            .0,
+            "github.com"
+        );
+        assert_eq!(
+            describe_process(
+                "Google Chrome",
+                "chrome",
+                Some("/opt/chrome/chrome --type=renderer --extension-process")
+            )
+            .0,
+            "Extension"
+        );
+        assert_eq!(
+            describe_process(
+                "Google Chrome",
+                "chrome",
+                Some("/opt/chrome/chrome --type=gpu-process")
+            )
+            .0,
+            "GPU"
+        );
+        assert_eq!(
+            describe_process(
+                "Google Chrome",
+                "chrome",
+                Some("/opt/chrome/chrome --type=utility --utility-sub-type=network.mojom.NetworkService")
+            )
+            .0,
+            "Network"
+        );
+        assert_eq!(
+            describe_process(
+                "Cursor",
+                "Cursor Helper",
+                Some("/Applications/Cursor.app/Contents/MacOS/Cursor --ms-enable-electron-run-as-node /resources/app/out/bootstrap-fork.js --type=extensionHost")
+            )
+            .0,
+            "extensionHost"
+        );
+        assert_eq!(
+            describe_process(
+                "Firefox",
+                "Isolated Web Co",
+                Some("/usr/lib/firefox/firefox -contentproc -childID 3 webIsolated=https://news.ycombinator.com")
+            )
+            .0,
+            "news.ycombinator.com"
+        );
+        assert_eq!(
+            describe_process(
+                "Firefox",
+                "Isolated Web Co",
+                Some("/usr/lib/firefox/firefox -contentproc")
+            )
+            .0,
+            "Tab (Web Content)"
+        );
+        assert_eq!(
+            describe_process(
+                "node",
+                "node",
+                Some("/usr/local/bin/node /app/node_modules/.bin/vite --port 3000")
+            )
+            .0,
+            "vite"
+        );
+    }
+
+    #[test]
+    fn ps_args_output_maps_pids_to_full_command_lines() {
+        let parsed = parse_ps_args(
+            "  501 /opt/chrome/chrome --type=gpu-process\n  502 /usr/bin/node server.js\nbad\n",
+        );
+        assert_eq!(
+            parsed.get(&501).map(String::as_str),
+            Some("/opt/chrome/chrome --type=gpu-process")
+        );
+        assert_eq!(
+            parsed.get(&502).map(String::as_str),
+            Some("/usr/bin/node server.js")
+        );
     }
 }
 
